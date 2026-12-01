@@ -17,16 +17,20 @@ from ffmpeg_core import (
     NVENC_FALLBACK_NOTE, effective_use_nvenc, speed_index, speed_key_at,
 )
 from flv_hevc_fix import detect_legacy_hevc_flv
+from ui.tabs.base_task_tab import BaseTaskTab
 from ui.theme import msg_info, msg_warn
 from ui.widgets import FileListWidget, _fill_speed_combo, _fix_input_heights
 
 # ==================== 合并页签 ====================
-class MergeTab(QWidget):
+class MergeTab(BaseTaskTab):
+    def start_button(self):
+        return self.btn_merge
+
+    def start_button_text(self):
+        return "开始合并"
+
     def __init__(self, config, status_bar, parent=None):
-        super().__init__(parent)
-        self.config = config
-        self.status_bar = status_bar
-        self.worker = None
+        super().__init__(config, status_bar, parent)
         self._any_input_has_video = False
         self._merge_output = ""
         self._flv_temp_dir = ""
@@ -151,7 +155,7 @@ class MergeTab(QWidget):
         self.btn_sort.clicked.connect(self._auto_sort)
         self.btn_browse_out.clicked.connect(self._browse_output)
         self.btn_merge.clicked.connect(self._start_merge)
-        self.btn_cancel.clicked.connect(self._cancel_merge)
+        self.btn_cancel.clicked.connect(self._cancel_task)
         self.file_list.files_dropped.connect(self._add_file_paths)
         self.file_list.reordered.connect(self._update_indices)
 
@@ -284,13 +288,6 @@ class MergeTab(QWidget):
             self.lbl_status.setObjectName("warning")
         self.style().unpolish(self.lbl_status)
         self.style().polish(self.lbl_status)
-
-    def _browse_output(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "选择输出文件", "", "MP4 文件 (*.mp4);;MKV 文件 (*.mkv);;所有文件 (*)"
-        )
-        if path:
-            self.txt_output.setText(path)
 
     def _start_merge(self):
         paths = [self.file_list.item(i).data(Qt.UserRole)
@@ -478,11 +475,7 @@ class MergeTab(QWidget):
             debug_log.write(f"临时目录清理失败: {path}: {e}")
 
     def _reset_merge_buttons(self):
-        self.btn_merge.setEnabled(True)
-        self.btn_merge.setText("开始合并")
-        self.btn_cancel.setVisible(False)
-        self.btn_cancel.setEnabled(True)
-        self.btn_cancel.setText("取消")
+        self._finish_ui_reset()
 
     def _debug_log_start(self, ff, paths, output, ok, msg, re_encode, plan):
         """把合并前的全部关键信息写入 merge_debug_log.txt。"""
@@ -528,31 +521,13 @@ class MergeTab(QWidget):
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_signal.connect(self._on_finished)
-        self.btn_merge.setEnabled(False)
-        self.btn_merge.setText("处理中...")
-        self.btn_cancel.setVisible(True)
-        self.btn_cancel.setEnabled(True)
-        self.btn_cancel.setText("取消")
-        self.progress.setVisible(True)
-        self.progress.setValue(0)
+        self._arm_running_ui()
         if not keep_log:
             self.log.clear()
         self.log.appendPlainText(f"诊断日志: {debug_log.log_path()}")
         if self._nvenc_note:
             self.log.appendPlainText(self._nvenc_note)
         self.worker.start()
-
-    def _cancel_merge(self):
-        if self.worker and self.worker.isRunning():
-            self.btn_cancel.setEnabled(False)
-            self.btn_cancel.setText("取消中...")
-            self.worker.cancel()
-
-    def _on_progress(self, pct):
-        self.progress.setValue(pct)
-
-    def _on_log(self, msg):
-        self.log.appendPlainText(msg)
 
     def _on_finished(self, success, msg):
         lost = success and self._output_lost_video()
@@ -561,11 +536,7 @@ class MergeTab(QWidget):
         else:
             debug_log.write(f"[{'成功' if success else '失败'}] {msg}")
         self._cleanup_flv_temp()
-        self.btn_merge.setEnabled(True)
-        self.btn_merge.setText("开始合并")
-        self.btn_cancel.setVisible(False)
-        self.btn_cancel.setEnabled(True)
-        self.btn_cancel.setText("取消")
+        self._finish_ui_reset()
         log_tip = f"\n\n诊断日志:\n{debug_log.log_path()}"
         if lost:
             msg_warn(
