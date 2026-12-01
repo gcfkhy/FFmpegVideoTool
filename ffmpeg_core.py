@@ -129,6 +129,17 @@ def escape_concat_path(path):
     return safe.replace("'", "'\\''")
 
 
+def command_for_popen(cmd):
+    """复制命令再交给 Popen。ffmpeg 缺少 -nostdin 时插到可执行文件后面。"""
+    run_cmd = list(cmd or [])
+    if not run_cmd:
+        return run_cmd
+    base = os.path.basename(run_cmd[0]).lower()
+    if base.startswith("ffmpeg") and "-nostdin" not in run_cmd:
+        run_cmd.insert(1, "-nostdin")
+    return run_cmd
+
+
 def profile_key(info):
     v = info.get("video") or {}
     a = info.get("audio") or {}
@@ -625,6 +636,7 @@ class FFmpegWorker(QThread):
 
     def _run_one(self, step, done_weight, total_weight):
         cmd = step.get("cmd") or []
+        run_cmd = command_for_popen(cmd)
         duration = float(step.get("duration") or 0)
         weight = max(step.get("weight") or 0, 0.1)
         self.log.emit("命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
@@ -632,13 +644,14 @@ class FFmpegWorker(QThread):
             debug_log.write("--- 执行命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         last_progress = ""
         process = subprocess.Popen(
-            cmd,
+            run_cmd,
             stderr=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=NO_WINDOW,
         )
         self._process = process
         try:
