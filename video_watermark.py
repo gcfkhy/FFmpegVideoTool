@@ -17,7 +17,7 @@ import tempfile
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PySide6.QtCore import QThread, Signal
 
 from app_log import logger
 
@@ -299,10 +299,10 @@ def suggest_output(input_path, as_new_file):
 class VideoWatermarkWorker(QThread):
     """后台批量执行视频加水印"""
 
-    progress = pyqtSignal(int)          # 总进度 0-100
-    file_progress = pyqtSignal(int)     # 当前文件进度 0-100
-    log = pyqtSignal(str)
-    finished_signal = pyqtSignal(bool, str)
+    progress = Signal(int)          # 总进度 0-100
+    file_progress = Signal(int)     # 当前文件进度 0-100
+    log = Signal(str)
+    finished_signal = Signal(bool, str)
 
     def __init__(self, jobs, parent=None):
         """jobs: [(input_path, temp_path, replace, cmd, duration, extra_temps), ...]"""

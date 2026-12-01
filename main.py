@@ -1,15 +1,15 @@
 import sys
 import os
 
-# 必须在导入 PyQt5 之前设置
+# 必须在导入 PySide6 之前设置
 os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '1'
 os.environ['QT_ENABLE_HIGHDPI_SCALING'] = '1'
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QStackedWidget,
 )
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QIcon
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QIcon
 
 import debug_log
 from app_log import logger
@@ -150,8 +150,11 @@ class MainWindow(QMainWindow):
 
 
 def main():
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    # Qt6 默认开启高 DPI。这两个属性只在 Qt5 里存在。
+    for attr in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
+        flag = getattr(Qt, attr, None)
+        if flag is not None:
+            QApplication.setAttribute(flag, True)
     try:
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -167,7 +170,7 @@ def main():
     theme.apply_app_theme(app, config.get("theme", "light"))
     window = MainWindow()
     window.show()
-    sys.exit(app.exec_())
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
