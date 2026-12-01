@@ -1334,7 +1334,8 @@ class MergeTab(QWidget):
 
     def _run_worker(self, plan, output=None, keep_log=False):
         self.worker = FFmpegWorker(
-            steps=plan["steps"], cleanup=plan.get("cleanup"))
+            steps=plan["steps"], cleanup=plan.get("cleanup"),
+            outputs=[output] if output else None)
         ff = self._get_ff()
         self.worker.debug_ffmpeg = ff.ffmpeg
         self.worker.debug_ffprobe = ff.ffprobe
@@ -1732,7 +1733,9 @@ class CompressTab(QWidget):
         self._run_worker(cmd, self.file_info["duration"])
 
     def _run_worker(self, cmd, duration):
-        self.worker = FFmpegWorker(cmd, duration)
+        output = self.txt_output.text().strip()
+        self.worker = FFmpegWorker(
+            cmd, duration, outputs=[output] if output else None)
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_signal.connect(self._on_finished)

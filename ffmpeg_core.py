@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from datetime import datetime
 
@@ -556,7 +557,8 @@ class FFmpegWorker(QThread):
     log = pyqtSignal(str)
     finished_signal = pyqtSignal(bool, str)
 
-    def __init__(self, cmd=None, duration=0, temp_file=None, steps=None, cleanup=None):
+    def __init__(self, cmd=None, duration=0, temp_file=None, steps=None,
+                 cleanup=None, outputs=None):
         super().__init__()
         if steps:
             self.steps = steps
@@ -570,6 +572,8 @@ class FFmpegWorker(QThread):
         self.cleanup = list(cleanup or [])
         if temp_file:
             self.cleanup.append(temp_file)
+        self.outputs = [p for p in (outputs or []) if p]
+        self._t0 = None
         self._cancelled = False
         self._process = None
         # 诊断日志：由调用方（合并页签）开启，None 表示不记录
@@ -599,6 +603,8 @@ class FFmpegWorker(QThread):
                 pass
 
     def run(self):
+        self._t0 = time.time()
+        success = False
         try:
             total_weight = sum(max(step.get("weight") or 0, 0.1) for step in self.steps)
             done_weight = 0.0
@@ -625,6 +631,7 @@ class FFmpegWorker(QThread):
                 except Exception as e:
                     debug_log.write(f"后检查异常: {e}")
             self.progress.emit(100)
+            success = True
             self.finished_signal.emit(True, "完成")
         except Exception as e:
             if self.debug_ffmpeg:
@@ -632,7 +639,31 @@ class FFmpegWorker(QThread):
                 debug_log.write("Worker 异常:\n" + traceback.format_exc())
             self.finished_signal.emit(False, str(e))
         finally:
+            if not success:
+                self._discard_incomplete_outputs()
             self._cleanup()
+
+    def _discard_incomplete_outputs(self):
+        """删掉本次运行写出的半成品。更早的同名文件保留。"""
+        if self._t0 is None:
+            return
+        cutoff = self._t0 - 1
+        for path in self.outputs:
+            try:
+                if not path or not os.path.isfile(path):
+                    continue
+                if os.path.getmtime(path) < cutoff:
+                    continue
+                os.remove(path)
+                msg = f"已删除未完成的输出文件: {path}"
+                self.log.emit(msg)
+                debug_log.write(msg)
+            except Exception as e:
+                try:
+                    debug_log.write(f"删除未完成的输出文件失败: {path}: {e}")
+                    self.log.emit(f"删除未完成的输出文件失败: {path}")
+                except Exception:
+                    pass
 
     def _run_one(self, step, done_weight, total_weight):
         cmd = step.get("cmd") or []
