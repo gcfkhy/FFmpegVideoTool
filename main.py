@@ -23,7 +23,8 @@ from PyQt5.QtGui import QPalette, QColor, QIcon
 import debug_log
 from config import Config
 from ffmpeg_core import (
-    FFmpegWrapper, FileSorter, FFmpegWorker, FlvFixWorker, NvencProbeWorker,
+    CompatCheckWorker, FFmpegWrapper, FileSorter, FFmpegWorker, FlvFixWorker,
+    NvencProbeWorker,
     NVENC_FALLBACK_NOTE, SPEED_LABELS, effective_use_nvenc, speed_index,
     speed_key_at,
 )
@@ -882,6 +883,8 @@ class MergeTab(QWidget):
         self._fix_sources = []
         self._fix_started = 0.0
         self._nvenc_note = ""
+        self._compat_seq = 0
+        self._compat_workers = []
         self._init_ui()
 
     def _init_ui(self):
@@ -1097,6 +1100,8 @@ class MergeTab(QWidget):
     def _check_compatibility(self):
         paths = [self.file_list.item(i).data(Qt.UserRole)
                  for i in range(self.file_list.count())]
+        self._compat_seq += 1
+        seq = self._compat_seq
         if len(paths) < 2:
             self.lbl_status.setText("")
             return
@@ -1104,14 +1109,27 @@ class MergeTab(QWidget):
         if not ff.ffprobe or not os.path.exists(ff.ffprobe):
             self.lbl_status.setText("⚠ 未找到 FFprobe，无法检查编码")
             self.lbl_status.setObjectName("warning")
+            self.style().unpolish(self.lbl_status)
+            self.style().polish(self.lbl_status)
+            return
+        self.status_bar.showMessage("正在检查编码…")
+        worker = CompatCheckWorker(ff, paths, seq)
+        worker.result_ready.connect(self._on_compat_checked)
+        self._compat_workers.append(worker)
+        self._compat_workers = [
+            item for item in self._compat_workers if item.isRunning() or item is worker]
+        worker.start()
+
+    def _on_compat_checked(self, seq, ok, msg, _infos):
+        if seq != self._compat_seq:
+            return
+        self.status_bar.showMessage("就绪")
+        if ok:
+            self.lbl_status.setText(f"✓ {msg}")
+            self.lbl_status.setObjectName("success")
         else:
-            ok, msg, _ = ff.check_compatibility(paths)
-            if ok:
-                self.lbl_status.setText(f"✓ {msg}")
-                self.lbl_status.setObjectName("success")
-            else:
-                self.lbl_status.setText(f"⚠ {msg}")
-                self.lbl_status.setObjectName("warning")
+            self.lbl_status.setText(f"⚠ {msg}")
+            self.lbl_status.setObjectName("warning")
         self.style().unpolish(self.lbl_status)
         self.style().polish(self.lbl_status)
 
@@ -1138,7 +1156,14 @@ class MergeTab(QWidget):
             return
 
         ff = self._get_ff()
-        ok, msg, infos = ff.check_compatibility(paths)
+        cache_miss = any(not ff.probe_is_cached(path) for path in paths)
+        if cache_miss:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok, msg, infos = ff.check_compatibility(paths)
+        finally:
+            if cache_miss:
+                QApplication.restoreOverrideCursor()
         if not infos:
             msg_warn(self, "提示", msg or "无法读取文件信息")
             return

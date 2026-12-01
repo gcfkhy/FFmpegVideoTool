@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter
 from datetime import datetime
@@ -19,6 +20,19 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 # (ffmpeg 绝对路径, encoder) -> 本次进程内的运行时探测结果
 _NVENC_RUNTIME_CACHE = {}
 NVENC_FALLBACK_NOTE = "未检测到可用 NVENC，已改用软件编码（速度较慢）"
+# (abspath, size, mtime_ns) -> ffprobe JSON。失败不缓存。
+_PROBE_CACHE = {}
+_PROBE_CACHE_MAX = 256
+_PROBE_LOCK = threading.Lock()
+
+
+def _probe_cache_key(filepath):
+    try:
+        st = os.stat(filepath)
+    except OSError:
+        return None
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+    return (os.path.abspath(filepath), st.st_size, mtime_ns)
 
 # NVENC 预设：p1 最快，p7 最慢。软编映射到 x264/x265 对应档位。
 SPEED_KEYS = ("fastest", "fast", "balanced", "quality")
@@ -237,9 +251,22 @@ class FFmpegWrapper:
         self.ffmpeg = ffmpeg_path
         self.ffprobe = ffprobe_path
 
+    def probe_is_cached(self, filepath):
+        key = _probe_cache_key(filepath)
+        if key is None:
+            return False
+        with _PROBE_LOCK:
+            return key in _PROBE_CACHE
+
     def probe(self, filepath):
         if not self.ffprobe or not os.path.exists(self.ffprobe):
             return None
+        key = _probe_cache_key(filepath)
+        if key is not None:
+            with _PROBE_LOCK:
+                cached = _PROBE_CACHE.get(key)
+            if cached is not None:
+                return cached
         cmd = [
             self.ffprobe, "-v", "error",
             "-show_entries",
@@ -254,7 +281,13 @@ class FFmpegWrapper:
                 creationflags=NO_WINDOW,
             )
             if result.returncode == 0:
-                return json.loads(result.stdout)
+                data = json.loads(result.stdout)
+                if key is not None:
+                    with _PROBE_LOCK:
+                        _PROBE_CACHE[key] = data
+                        while len(_PROBE_CACHE) > _PROBE_CACHE_MAX:
+                            _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
+                return data
         except Exception:
             pass
         return None
@@ -600,6 +633,22 @@ class FFmpegWrapper:
         if size_bytes >= 1024 ** 3:
             return f"{size_bytes / 1024**3:.2f} GB"
         return f"{size_bytes / 1024**2:.1f} MB"
+
+
+class CompatCheckWorker(QThread):
+    """后台检查合并文件是否同一套编码。过期结果由序号丢弃。"""
+
+    result_ready = pyqtSignal(int, bool, str, object)
+
+    def __init__(self, wrapper, filepaths, seq):
+        super().__init__()
+        self.wrapper = wrapper
+        self.filepaths = list(filepaths)
+        self.seq = int(seq)
+
+    def run(self):
+        ok, msg, infos = self.wrapper.check_compatibility(self.filepaths)
+        self.result_ready.emit(self.seq, bool(ok), msg or "", infos)
 
 
 class NvencProbeWorker(QThread):
