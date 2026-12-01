@@ -16,6 +16,8 @@ LOG_NAME = "merge_debug_log.txt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _lock = threading.Lock()
 _path_cache = None
+_last_line = None
+_repeat = 0
 
 
 def _candidate_dirs():
@@ -47,13 +49,43 @@ def log_path():
     return ""
 
 
-def write(text=""):
+def _emit(text):
+    p = log_path()
+    if not p:
+        return
+    with open(p, "a", encoding="utf-8", errors="replace") as f:
+        f.write(str(text) + "\n")
+
+
+def _flush_locked():
+    """把连续重复行的次数写出去。调用方必须已持有 _lock。"""
+    global _repeat
+    if _repeat > 0:
+        _emit(f"上一行重复 {_repeat} 次")
+        _repeat = 0
+
+
+def flush():
+    """结束一段连续输出时调用，避免最后一批重复行没有计数。"""
     try:
-        p = log_path()
-        if not p:
-            return
-        with _lock, open(p, "a", encoding="utf-8", errors="replace") as f:
-            f.write(str(text) + "\n")
+        with _lock:
+            _flush_locked()
+    except Exception:
+        pass
+
+
+def write(text=""):
+    """写入一行。连续相同的行只保留第一次，其余折叠成「上一行重复 N 次」。"""
+    global _last_line, _repeat
+    try:
+        line = str(text)
+        with _lock:
+            if _last_line is not None and line == _last_line:
+                _repeat += 1
+                return
+            _flush_locked()
+            _emit(line)
+            _last_line = line
     except Exception:
         pass
 

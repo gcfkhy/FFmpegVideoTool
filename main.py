@@ -2,6 +2,7 @@ import sys
 import os
 import shutil
 import tempfile
+import time
 
 # 必须在导入 PyQt5 之前设置
 os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '1'
@@ -22,9 +23,10 @@ from PyQt5.QtGui import QPalette, QColor, QIcon
 import debug_log
 from config import Config
 from ffmpeg_core import (
-    FFmpegWrapper, FileSorter, FFmpegWorker,
+    FFmpegWrapper, FileSorter, FFmpegWorker, FlvFixWorker,
     SPEED_LABELS, speed_index, speed_key_at,
 )
+from flv_hevc_fix import detect_legacy_hevc_flv
 from pdf_tools import (PdfWorker, DOC_EXTS, PDF_EXTS, font_path,
                        collect_files, word_to_pdf, set_pdf_permissions,
                        add_text_watermark, convert_to_image_pdf)
@@ -872,6 +874,12 @@ class MergeTab(QWidget):
         self.config = config
         self.status_bar = status_bar
         self.worker = None
+        self._any_input_has_video = False
+        self._merge_output = ""
+        self._flv_temp_dir = ""
+        self._orig_paths = []
+        self._fix_sources = []
+        self._fix_started = 0.0
         self._init_ui()
 
     def _init_ui(self):
@@ -1132,8 +1140,137 @@ class MergeTab(QWidget):
         if not infos:
             msg_warn(self, "提示", msg or "无法读取文件信息")
             return
+        # 以原始探测为准：旧式 HEVC FLV 的 codec 为空，但视频流仍然存在
+        self._any_input_has_video = any(
+            (info.get("video") or {}).get("present") for _, info in infos
+        )
+        self._merge_output = output
+        self._orig_paths = list(paths)
+        bad = ff.find_unreadable_video(infos)
+        if not bad:
+            self._merge_after_probe(paths, output, ff, ok, msg, infos)
+            return
+        legacy = [p for p in bad if detect_legacy_hevc_flv(p)]
+        legacy_set = set(legacy)
+        others = [p for p in bad if p not in legacy_set]
+        debug_log.section("检测旧式 HEVC FLV")
+        debug_log.write(f"检测到旧式 HEVC FLV: {'是' if legacy else '否'}")
+        for path in bad:
+            kind = "旧式 HEVC FLV" if path in legacy_set else "其他不可读"
+            debug_log.write(f"  {kind}: {path}")
+        if others:
+            self._warn_unreadable(others)
+            return
+        self._begin_flv_fix(bad, output)
+
+    def _warn_unreadable(self, paths):
+        names = "\n".join(os.path.basename(p) for p in paths)
+        debug_log.section("拦截：视频流无法识别")
+        for path in paths:
+            debug_log.write(f"视频流无法识别: {path}")
+        msg_warn(
+            self, "提示",
+            "以下文件的视频流无法被 ffmpeg 识别，合并会丢失画面（只剩声音）：\n"
+            f"{names}\n"
+            "可能是平台非标准封装的 HEVC FLV。请改用 H.264/标准格式录制，"
+            "或使用能读取该封装的其他工具转码后再合并。",
+        )
+
+    def _begin_flv_fix(self, sources, output):
+        out_dir = os.path.dirname(os.path.abspath(output)) or os.getcwd()
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            total = sum(os.path.getsize(p) for p in sources)
+            need = int(total * 1.1) + 1
+            free = shutil.disk_usage(out_dir).free
+        except OSError as e:
+            debug_log.write(f"无法准备修复目录: {e}")
+            msg_warn(self, "提示", f"无法在输出目录准备修复空间：\n{e}")
+            return
+        debug_log.write(
+            f"待转换 {len(sources)} 个，共 {total} 字节；"
+            f"需要空间 {need} 字节，剩余 {free} 字节")
+        if free < need:
+            debug_log.write("磁盘空间不足，已终止")
+            msg_warn(
+                self, "提示",
+                "输出磁盘剩余空间不足，无法修复 FLV 封装。\n"
+                f"需要约 {FFmpegWrapper.format_size(need)}，"
+                f"剩余 {FFmpegWrapper.format_size(free)}。",
+            )
+            return
+        try:
+            temp_dir = tempfile.mkdtemp(prefix=".flvfix_tmp_", dir=out_dir)
+        except OSError as e:
+            debug_log.write(f"创建临时目录失败: {e}")
+            msg_warn(self, "提示", f"无法创建临时目录：\n{e}")
+            return
+        self._flv_temp_dir = temp_dir
+        self._fix_sources = list(sources)
+        self._fix_started = time.perf_counter()
+        debug_log.write(f"临时目录: {temp_dir}")
+        self.worker = FlvFixWorker(sources, temp_dir)
+        self.worker.progress.connect(self._on_fix_progress)
+        self.worker.log.connect(self._on_log)
+        self.worker.finished_signal.connect(self._on_fix_finished)
+        self.btn_merge.setEnabled(False)
+        self.btn_merge.setText("正在修复 FLV 封装（0%）")
+        self.btn_cancel.setVisible(True)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setText("取消")
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        self.log.clear()
+        self.log.appendPlainText(f"诊断日志: {debug_log.log_path()}")
+        self.log.appendPlainText("正在把旧式 HEVC FLV 改写成 ffmpeg 可读的封装…")
+        self.worker.start()
+
+    def _on_fix_progress(self, pct):
+        self.progress.setValue(pct)
+        self.btn_merge.setText(f"正在修复 FLV 封装（{pct}%）")
+
+    def _on_fix_finished(self, success, msg, outputs):
+        if self._fix_started:
+            debug_log.write(
+                f"转换耗时: {time.perf_counter() - self._fix_started:.2f} 秒")
+            self._fix_started = 0.0
+        if not success or len(outputs) != len(self._fix_sources):
+            debug_log.write(f"FLV 修复失败: {msg}")
+            self._cleanup_flv_temp()
+            self._reset_merge_buttons()
+            if msg == "已取消":
+                msg_warn(self, "提示", "已取消")
+            else:
+                msg_warn(self, "失败", f"FLV 封装修复失败\n{msg}")
+            return
+        mapping = dict(zip(self._fix_sources, outputs))
+        paths = [mapping.get(p, p) for p in self._orig_paths]
+        ff = self._get_ff()
+        for path in outputs:
+            debug_log.log_probe(ff.ffprobe, path, "转换后")
+        ok, compat_msg, infos = ff.check_compatibility(paths)
+        if not infos:
+            debug_log.write(f"转换后无法探测: {compat_msg}")
+            self._cleanup_flv_temp()
+            self._reset_merge_buttons()
+            msg_warn(self, "提示", compat_msg or "转换后无法读取文件信息")
+            return
+        still_bad = ff.find_unreadable_video(infos)
+        if still_bad:
+            debug_log.write("转换后仍有不可读视频流")
+            rev = {dst: src for src, dst in zip(self._fix_sources, outputs)}
+            shown = [rev.get(p, p) for p in still_bad]
+            self._cleanup_flv_temp()
+            self._reset_merge_buttons()
+            self._warn_unreadable(shown)
+            return
+        self._merge_after_probe(paths, self._merge_output, ff, ok, compat_msg, infos, keep_log=True)
+
+    def _merge_after_probe(self, paths, output, ff, ok, msg, infos, keep_log=False):
         re_encode = self.chk_reencode.isChecked() and not ok
         if not ok and not self.chk_reencode.isChecked():
+            self._cleanup_flv_temp()
+            self._reset_merge_buttons()
             msg_warn(self, "提示", "文件编码不一致。勾选「编码不一致时重编码合并」后再试。")
             return
         plan = ff.build_merge_plan(
@@ -1144,7 +1281,26 @@ class MergeTab(QWidget):
             speed=speed_key_at(self.cmb_speed.currentIndex()),
         )
         self._debug_log_start(ff, paths, output, ok, msg, re_encode, plan)
-        self._run_worker(plan, output)
+        self._run_worker(plan, output, keep_log=keep_log)
+
+    def _cleanup_flv_temp(self):
+        path = self._flv_temp_dir
+        self._flv_temp_dir = ""
+        if not path:
+            return
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            debug_log.write(f"临时目录清理成功: {path}")
+        except Exception as e:
+            debug_log.write(f"临时目录清理失败: {path}: {e}")
+
+    def _reset_merge_buttons(self):
+        self.btn_merge.setEnabled(True)
+        self.btn_merge.setText("开始合并")
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setText("取消")
 
     def _debug_log_start(self, ff, paths, output, ok, msg, re_encode, plan):
         """把合并前的全部关键信息写入 merge_debug_log.txt。"""
@@ -1176,7 +1332,7 @@ class MergeTab(QWidget):
     def sync_speed(self, speed):
         self.cmb_speed.setCurrentIndex(speed_index(speed))
 
-    def _run_worker(self, plan, output=None):
+    def _run_worker(self, plan, output=None, keep_log=False):
         self.worker = FFmpegWorker(
             steps=plan["steps"], cleanup=plan.get("cleanup"))
         ff = self._get_ff()
@@ -1189,9 +1345,12 @@ class MergeTab(QWidget):
         self.btn_merge.setEnabled(False)
         self.btn_merge.setText("处理中...")
         self.btn_cancel.setVisible(True)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setText("取消")
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.log.clear()
+        if not keep_log:
+            self.log.clear()
         self.log.appendPlainText(f"诊断日志: {debug_log.log_path()}")
         self.worker.start()
 
@@ -1208,18 +1367,40 @@ class MergeTab(QWidget):
         self.log.appendPlainText(msg)
 
     def _on_finished(self, success, msg):
-        debug_log.write(f"[{'成功' if success else '失败'}] {msg}")
+        lost = success and self._output_lost_video()
+        if lost:
+            debug_log.write(f"输出文件不含视频流: {self._merge_output}")
+        else:
+            debug_log.write(f"[{'成功' if success else '失败'}] {msg}")
+        self._cleanup_flv_temp()
         self.btn_merge.setEnabled(True)
         self.btn_merge.setText("开始合并")
         self.btn_cancel.setVisible(False)
         self.btn_cancel.setEnabled(True)
         self.btn_cancel.setText("取消")
         log_tip = f"\n\n诊断日志:\n{debug_log.log_path()}"
+        if lost:
+            msg_warn(
+                self, "失败",
+                f"输出文件不含视频流\n{self._merge_output}{log_tip}",
+            )
+            return
         if success:
             self.progress.setValue(100)
             msg_info(self, "成功", f"合并完成\n{msg}{log_tip}")
         else:
             msg_warn(self, "失败", f"合并失败\n{msg}{log_tip}")
+
+    def _output_lost_video(self):
+        """输入里有视频流，但输出里已经没有。"""
+        if not self._any_input_has_video or not self._merge_output:
+            return False
+        if not os.path.exists(self._merge_output):
+            return True
+        ff = self._get_ff()
+        info = ff.parse_probe(ff.probe(self._merge_output))
+        present = bool(info and (info.get("video") or {}).get("present"))
+        return not present
 
 
 # ==================== 压缩页签 ====================
@@ -1486,6 +1667,15 @@ class CompressTab(QWidget):
             self._probe_file(input_path)
         if not self.file_info or self.file_info["duration"] <= 0:
             msg_warn(self, "提示", "无法读取文件信息")
+            return
+        if (self.file_info.get("video") or {}).get("unreadable"):
+            msg_warn(
+                self, "提示",
+                "该文件的视频流无法被 ffmpeg 识别，继续处理会丢失画面（只剩声音）：\n"
+                f"{os.path.basename(input_path)}\n"
+                "可能是平台非标准封装的 HEVC FLV。请改用 H.264/标准格式录制，"
+                "或使用能读取该封装的其他工具转码后再压缩。",
+            )
             return
 
         target_mb = self._get_target_size_mb()
@@ -2145,7 +2335,7 @@ class WatermarkTab(QWidget):
         speed = speed_key_at(self.cmb_speed.currentIndex())
         for f, probe in zip(files, probes):
             if not probe:
-                self.log.appendPlainText(f"✗ 无法读取，跳过: {f}")
+                self.log.appendPlainText(f"✗ 无法读取视频流，跳过: {f}")
                 skipped += 1
                 continue
             if self.chk_skip.isChecked() and is_marked(probe):

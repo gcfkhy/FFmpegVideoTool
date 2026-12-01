@@ -166,6 +166,89 @@ def test_profile_key():
     assert profile_key(_info("H264", 1920, 1080))[0] == "h264"
 
 
+def _probe(streams, duration="10"):
+    return {"format": {"duration": duration, "bit_rate": "1000"}, "streams": streams}
+
+
+def test_parse_probe_unreadable_video():
+    audio = {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2}
+    normal = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+        audio,
+    ]))
+    assert normal["video"]["present"] is True
+    assert normal["video"]["unreadable"] is False
+    assert normal["video"]["codec"] == "h264"
+
+    audio_only = FFmpegWrapper.parse_probe(_probe([audio]))
+    assert audio_only["video"]["present"] is False
+    assert audio_only["video"]["unreadable"] is False
+
+    # B 站 FLV codec id 12：ffprobe 给出视频流，但编码名为 null、宽高为 0
+    legacy = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "codec_name": None, "width": 0, "height": 0},
+        audio,
+    ]))
+    assert legacy["video"]["present"] is True
+    assert legacy["video"]["unreadable"] is True
+    assert legacy["video"]["codec"] == ""
+
+    missing_name = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "width": 320, "height": 240},
+    ]))
+    assert missing_name["video"]["unreadable"] is True
+
+    empty_name = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "codec_name": "", "width": 320, "height": 240},
+    ]))
+    assert empty_name["video"]["unreadable"] is True
+
+    zero_width = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "codec_name": "hevc", "width": 0, "height": 1080},
+    ]))
+    assert zero_width["video"]["present"] is True
+    assert zero_width["video"]["unreadable"] is True
+
+    zero_height = FFmpegWrapper.parse_probe(_probe([
+        {"codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 0},
+    ]))
+    assert zero_height["video"]["unreadable"] is True
+
+    ff = FFmpegWrapper("", "")
+    bad = ff.find_unreadable_video([
+        ("a.flv", legacy),
+        ("b.mp4", normal),
+        ("c.m4a", audio_only),
+        ("d.flv", zero_width),
+    ])
+    assert bad == ["a.flv", "d.flv"]
+
+
+def test_debug_log_collapses_duplicate_lines():
+    import debug_log
+    fd, path = tempfile.mkstemp(suffix=".txt")
+    os.close(fd)
+    old_path, old_line, old_repeat = debug_log._path_cache, debug_log._last_line, debug_log._repeat
+    try:
+        debug_log._path_cache = path
+        debug_log._last_line = None
+        debug_log._repeat = 0
+        debug_log.write("warn")
+        debug_log.write("warn")
+        debug_log.write("warn")
+        debug_log.flush()
+        debug_log.write("next")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        assert text == "warn\n上一行重复 2 次\nnext\n"
+    finally:
+        debug_log._path_cache = old_path
+        debug_log._last_line = old_line
+        debug_log._repeat = old_repeat
+        if os.path.exists(path):
+            os.remove(path)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0

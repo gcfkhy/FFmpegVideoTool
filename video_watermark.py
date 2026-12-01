@@ -79,7 +79,11 @@ def probe_video(ffprobe, path):
             return None
         width = int(v_stream.get("width", 0) or 0)
         height = int(v_stream.get("height", 0) or 0)
-        if width <= 0 or height <= 0:
+        codec_name = v_stream.get("codec_name") or ""
+        if not isinstance(codec_name, str):
+            codec_name = str(codec_name)
+        # 与合并相同：编码名为空或宽高为 0 时 ffmpeg 读不出画面，不能接着转码
+        if width <= 0 or height <= 0 or not codec_name.strip():
             return None
         fps = 0.0
         rate = v_stream.get("r_frame_rate", "0/1")
@@ -96,7 +100,7 @@ def probe_video(ffprobe, path):
         comment = tags.get("comment", "")
         return {
             "width": width, "height": height,
-            "codec": v_stream.get("codec_name", "") or "",
+            "codec": codec_name,
             "fps": fps, "duration": duration, "comment": comment.strip(),
             "audio": {
                 "codec": a_stream.get("codec_name", "") if a_stream else "",

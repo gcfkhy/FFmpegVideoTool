@@ -33,7 +33,7 @@ if not exist ffmpeg_bin\ffmpeg.exe (
     pause
     exit /b 1
 )
-python -m PyInstaller --noconsole --onedir --noupx --name MediaKit --icon assets/icon.ico --add-data "assets;assets" --add-data "ffmpeg_bin;ffmpeg_bin" --add-data "msyh.ttc;." --hidden-import pypdf --hidden-import pypdf.constants --hidden-import PyPDF2 --hidden-import pymupdf --hidden-import fitz --hidden-import reportlab --hidden-import reportlab.pdfgen.canvas --hidden-import reportlab.pdfbase._fontdata --hidden-import PIL --hidden-import win32com --hidden-import win32com.client --hidden-import pythoncom --clean main.py
+python -m PyInstaller --noconsole --onedir --noupx --name MediaKit --icon assets/icon.ico --add-data "assets;assets" --add-data "ffmpeg_bin;ffmpeg_bin" --add-data "msyh.ttc;." --hidden-import pypdf --hidden-import pypdf.constants --hidden-import PyPDF2 --hidden-import pymupdf --hidden-import fitz --hidden-import reportlab --hidden-import reportlab.pdfgen.canvas --hidden-import reportlab.pdfbase._fontdata --hidden-import PIL --hidden-import win32com --hidden-import win32com.client --hidden-import pythoncom --hidden-import flv_hevc_fix --clean main.py
 if errorlevel 1 (
     echo Build failed!
     pause

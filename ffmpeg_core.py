@@ -10,6 +10,7 @@ from datetime import datetime
 from PyQt5.QtCore import QThread, pyqtSignal
 
 import debug_log
+from flv_hevc_fix import FlvFixError, convert_flv
 
 # Windows 下隐藏子进程的控制台窗口，避免黑框闪烁
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -227,14 +228,24 @@ class FFmpegWrapper:
         v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
         a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
         duration = float(fmt.get("duration", 0) or 0)
+        present = v_stream is not None
+        codec = (v_stream.get("codec_name") or "") if v_stream else ""
+        if not isinstance(codec, str):
+            codec = str(codec)
+        width = int(v_stream.get("width", 0) or 0) if v_stream else 0
+        height = int(v_stream.get("height", 0) or 0) if v_stream else 0
+        # codec id 12 这类非标准 FLV：流在，但编码名为空、宽高为 0，ffmpeg 拷贝时会丢掉画面
+        unreadable = present and (not codec.strip() or width == 0 or height == 0)
         return {
             "duration": duration,
             "bit_rate": int(fmt.get("bit_rate", 0) or 0),
             "video": {
-                "codec": v_stream.get("codec_name", "") if v_stream else "",
+                "present": present,
+                "unreadable": unreadable,
+                "codec": codec,
                 "profile": v_stream.get("profile", "") if v_stream else "",
-                "width": int(v_stream.get("width", 0) or 0) if v_stream else 0,
-                "height": int(v_stream.get("height", 0) or 0) if v_stream else 0,
+                "width": width,
+                "height": height,
                 "fps": v_stream.get("r_frame_rate", "") if v_stream else "",
                 "pix_fmt": v_stream.get("pix_fmt", "") if v_stream else "",
             },
@@ -265,6 +276,19 @@ class FFmpegWrapper:
                 info["audio"]["sample_rate"] != first["audio"]["sample_rate"]):
                 return False, "文件编码参数不一致，需要重编码合并", infos
         return True, "所有文件编码一致，可无损合并", infos
+
+    def find_unreadable_video(self, infos):
+        """视频流存在但 ffmpeg 读不出编码或分辨率的文件。"""
+        bad = []
+        for item in infos or []:
+            try:
+                path, info = item
+            except (TypeError, ValueError):
+                continue
+            video = (info or {}).get("video") or {}
+            if video.get("unreadable"):
+                bad.append(path)
+        return bad
 
     def _write_concat_list(self, filepaths):
         list_file = tempfile.NamedTemporaryFile(
@@ -633,6 +657,8 @@ class FFmpegWorker(QThread):
             process.wait()
         finally:
             self._process = None
+            if self.debug_ffmpeg:
+                debug_log.flush()
         if self.debug_ffmpeg:
             if last_progress:
                 debug_log.write("  ffmpeg> (最后进度) " + last_progress)
@@ -652,3 +678,73 @@ class FFmpegWorker(QThread):
                     os.unlink(path)
             except Exception:
                 pass
+
+
+class FlvFixWorker(QThread):
+    """把旧式 HEVC FLV 改写成标准增强版 FLV，不重新编码。"""
+
+    progress = pyqtSignal(int)
+    log = pyqtSignal(str)
+    finished_signal = pyqtSignal(bool, str, list)
+
+    def __init__(self, filepaths, temp_dir):
+        super().__init__()
+        self.filepaths = list(filepaths)
+        self.temp_dir = temp_dir
+        self._cancelled = False
+        self._made = []
+
+    def cancel(self):
+        self._cancelled = True
+
+    def _discard_made(self):
+        for path in self._made:
+            try:
+                if path and os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        self._made = []
+
+    def run(self):
+        outputs = []
+        try:
+            sizes = [os.path.getsize(p) for p in self.filepaths]
+            total = sum(sizes) or 1
+            done = 0
+            for index, src in enumerate(self.filepaths):
+                if self._cancelled:
+                    self._discard_made()
+                    self.finished_signal.emit(False, "已取消", [])
+                    return
+                dst = os.path.join(self.temp_dir, f"{index:03d}_{os.path.basename(src)}")
+                self._made.append(dst)
+                file_size = sizes[index]
+
+                def progress_cb(pct, base=done, nbytes=file_size):
+                    overall = int((base + nbytes * (pct / 100.0)) * 100 / total)
+                    self.progress.emit(min(99, max(0, overall)))
+
+                def cancel_cb():
+                    return self._cancelled
+
+                self.log.emit(f"修复封装: {os.path.basename(src)}")
+                converted, dropped = convert_flv(
+                    src, dst, progress_cb=progress_cb, cancel_cb=cancel_cb)
+                if self._cancelled:
+                    self._discard_made()
+                    self.finished_signal.emit(False, "已取消", [])
+                    return
+                self.log.emit(
+                    f"完成 {os.path.basename(src)}：改写视频包 {converted} 个，丢弃 {dropped} 个")
+                outputs.append(dst)
+                done += file_size
+                self.progress.emit(min(99, int(done * 100 / total)))
+            self.progress.emit(100)
+            self.finished_signal.emit(True, "完成", outputs)
+        except FlvFixError as e:
+            self._discard_made()
+            self.finished_signal.emit(False, str(e), [])
+        except Exception as e:
+            self._discard_made()
+            self.finished_signal.emit(False, str(e), [])
