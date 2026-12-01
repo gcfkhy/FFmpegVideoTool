@@ -123,6 +123,12 @@ def escape_filter_path(path):
     return f"'{p}'"
 
 
+def escape_concat_path(path):
+    """转义 concat 清单里的路径。单引号写成 '\\''，反斜杠改为正斜杠。"""
+    safe = path.replace("\\", "/")
+    return safe.replace("'", "'\\''")
+
+
 def profile_key(info):
     v = info.get("video") or {}
     a = info.get("audio") or {}
@@ -295,7 +301,8 @@ class FFmpegWrapper:
             mode="w", suffix=".txt", delete=False, encoding="utf-8"
         )
         for f in filepaths:
-            safe = f.replace("\\", "/")
+            # FlvFixWorker 的临时名（000_原文件名.flv）也会走到这里
+            safe = escape_concat_path(f)
             list_file.write(f"file '{safe}'\n")
         list_file.close()
         return list_file.name
