@@ -12,6 +12,7 @@ from datetime import datetime
 from PyQt5.QtCore import QThread, pyqtSignal
 
 import debug_log
+from app_log import logger
 from flv_hevc_fix import FlvFixError, convert_flv
 
 # Windows 下隐藏子进程的控制台窗口，避免黑框闪烁
@@ -156,7 +157,7 @@ def hevc_mp4_tag_args(vcodec, output):
 def escape_filter_path(path):
     """转义后可放进 ffmpeg 滤镜图的路径（Windows 盘符冒号、反斜杠）。"""
     p = os.path.abspath(path).replace("\\", "/")
-    p = p.replace("\\", "/").replace(":", "\\:").replace("'", r"\'")
+    p = p.replace(":", "\\:").replace("'", r"\'")
     return f"'{p}'"
 
 
@@ -289,7 +290,7 @@ class FFmpegWrapper:
                             _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)))
                 return data
         except Exception:
-            pass
+            logger.debug("ffprobe 失败: %s", filepath, exc_info=True)
         return None
 
     @staticmethod
@@ -718,7 +719,7 @@ class FFmpegWorker(QThread):
             try:
                 self._process.kill()
             except Exception:
-                pass
+                logger.debug("结束 ffmpeg 进程失败", exc_info=True)
 
     def run(self):
         self._t0 = time.time()
@@ -781,7 +782,7 @@ class FFmpegWorker(QThread):
                     debug_log.write(f"删除未完成的输出文件失败: {path}: {e}")
                     self.log.emit(f"删除未完成的输出文件失败: {path}")
                 except Exception:
-                    pass
+                    logger.debug("记录输出清理失败", exc_info=True)
 
     def _run_one(self, step, done_weight, total_weight):
         cmd = step.get("cmd") or []
@@ -871,7 +872,7 @@ class FFmpegWorker(QThread):
                 elif os.path.exists(path):
                     os.unlink(path)
             except Exception:
-                pass
+                logger.debug("清理临时文件失败", exc_info=True)
 
 
 class FlvFixWorker(QThread):

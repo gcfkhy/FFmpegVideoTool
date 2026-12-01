@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QIcon
 
 import debug_log
+from app_log import logger
 from config import Config
 from ui import theme
 from ui.widgets import NavRail
@@ -156,7 +157,7 @@ def main():
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
     except Exception:
-        pass
+        logger.debug("当前 Qt 不支持高精度缩放取整策略", exc_info=True)
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")

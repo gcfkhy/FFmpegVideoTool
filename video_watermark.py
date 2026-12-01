@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+from app_log import logger
+
 from ffmpeg_core import (
     NO_WINDOW,
     audio_encode_args,
@@ -91,7 +93,7 @@ def probe_video(ffprobe, path):
             num, _, den = rate.partition("/")
             fps = float(num) / float(den or 1)
         except Exception:
-            pass
+            logger.debug("解析帧率失败", exc_info=True)
         try:
             duration = float(info.get("format", {}).get("duration", 0) or 0)
         except (TypeError, ValueError):
@@ -315,7 +317,7 @@ class VideoWatermarkWorker(QThread):
             try:
                 self._process.kill()
             except Exception:
-                pass
+                logger.debug("结束水印 ffmpeg 进程失败", exc_info=True)
 
     def _run_one(self, idx, input_path, temp_path, replace, cmd, duration, extra_temps):
         total = len(self.jobs)
@@ -367,7 +369,7 @@ class VideoWatermarkWorker(QThread):
                     and os.path.exists(temp_path):
                 os.remove(temp_path)
         except Exception:
-            pass
+            logger.debug("删除水印临时文件失败", exc_info=True)
 
     @staticmethod
     def _cleanup_temps(paths):
@@ -376,7 +378,7 @@ class VideoWatermarkWorker(QThread):
                 if path and os.path.exists(path):
                     os.remove(path)
             except Exception:
-                pass
+                logger.debug("删除水印临时文件失败", exc_info=True)
 
     def run(self):
         done = 0

@@ -15,6 +15,8 @@ import sys
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+from app_log import logger
+
 try:  # 新版 PyMuPDF
     import pymupdf as fitz
 except ImportError:
@@ -71,7 +73,7 @@ def _ensure_pywin32():
             try:
                 os.add_dll_directory(sub)
             except Exception:
-                pass
+                logger.debug("添加 pywin32 DLL 目录失败", exc_info=True)
         if sub not in sys.path:
             sys.path.insert(0, sub)
 
@@ -172,7 +174,7 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
                     try:
                         doc.AcceptAllRevisions()
                     except Exception:
-                        pass
+                        logger.debug("接受 Word 修订失败", exc_info=True)
                     for i in range(doc.Comments.Count, 0, -1):
                         doc.Comments(i).Delete()
                     doc.ExportAsFixedFormat(
@@ -200,7 +202,7 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
             try:
                 word.Quit()
             except Exception:
-                pass
+                logger.debug("退出 Word 失败", exc_info=True)
 
 
 # ==================== PDF 权限限制 ====================

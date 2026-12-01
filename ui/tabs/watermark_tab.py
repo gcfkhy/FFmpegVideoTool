@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 
 import debug_log
+from app_log import logger
 from ffmpeg_core import (
     FFmpegWrapper, NVENC_FALLBACK_NOTE, effective_use_nvenc, speed_index,
     speed_key_at,
@@ -256,7 +257,7 @@ class WatermarkTab(QWidget):
                             if path and os.path.exists(path):
                                 os.remove(path)
                         except Exception:
-                            pass
+                            logger.debug("取消前删除水印临时文件失败", exc_info=True)
                 return
 
         self.worker = VideoWatermarkWorker(jobs)

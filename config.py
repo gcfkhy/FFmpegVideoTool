@@ -4,6 +4,7 @@ import shutil
 import sys
 
 import paths
+from app_log import logger
 
 
 def _bundled_ffmpeg(name):
@@ -48,7 +49,7 @@ class Config:
             try:
                 shutil.copy(legacy_cfg, new_cfg)
             except Exception:
-                pass
+                logger.debug("迁移旧配置失败", exc_info=True)
         os.makedirs(self._appdata_dir, exist_ok=True)
         return os.path.join(self._appdata_dir, "config.json")
 
@@ -62,10 +63,11 @@ class Config:
                 if not isinstance(loaded, dict):
                     raise ValueError("配置不是对象")
             except Exception:
+                logger.debug("配置文件无法解析，改用默认值", exc_info=True)
                 try:
                     os.replace(path, path + ".bad")
                 except Exception:
-                    pass
+                    logger.debug("无法重命名损坏的配置文件", exc_info=True)
                 loaded = {}
         return {**self._defaults(), **loaded}
 
