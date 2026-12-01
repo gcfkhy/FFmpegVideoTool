@@ -6,7 +6,7 @@ echo   目录直锟斤拷锟斤拷锟叫ｏ拷锟斤拷锟斤拷锟较匡拷
 echo ========================================
 echo.
 echo [1/4] Checking dependencies...
-pip install PyQt5 PyInstaller Pillow pypdf pymupdf reportlab pywin32 -q
+pip install -r requirements.txt -r requirements-build.txt -q
 if errorlevel 1 (
     echo Dependency install failed!
     pause
