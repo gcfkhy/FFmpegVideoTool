@@ -9,6 +9,8 @@ from datetime import datetime
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+import debug_log
+
 # Windows 下隐藏子进程的控制台窗口，避免黑框闪烁
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -98,6 +100,19 @@ def audio_encode_args(audio_info=None, audio_bitrate=128, force_reencode=False):
     if not force_reencode and codec == "aac":
         return ["-c:a", "copy"]
     return ["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"]
+
+
+def hevc_mp4_tag_args(vcodec, output):
+    """HEVC 写入 mp4/mov/m4v 时强制 hvc1 标签。
+
+    ffmpeg 默认写 hev1，Windows 电影和电视、QuickTime、Safari、手机相册等
+    不认 hev1，表现为「只有声音、没有画面」。mkv/ts 等容器不需要。
+    """
+    name = (vcodec or "").lower()
+    ext = os.path.splitext(output or "")[1].lower()
+    if ext in (".mp4", ".mov", ".m4v") and any(k in name for k in ("hevc", "h265", "265")):
+        return ["-tag:v", "hvc1"]
+    return []
 
 
 def escape_filter_path(path):
@@ -261,13 +276,14 @@ class FFmpegWrapper:
         list_file.close()
         return list_file.name
 
-    def _concat_copy_cmd(self, filepaths, output):
+    def _concat_copy_cmd(self, filepaths, output, vcodec=None):
         list_file = self._write_concat_list(filepaths)
         cmd = [
             self.ffmpeg, "-y", "-f", "concat", "-safe", "0",
             "-i", list_file, "-c", "copy",
-            "-movflags", "+faststart", output,
         ]
+        cmd.extend(hevc_mp4_tag_args(vcodec, output))
+        cmd.extend(["-movflags", "+faststart", output])
         return cmd, list_file
 
     def _transcode_to_profile_cmd(self, input_path, output_path, info, majority,
@@ -303,6 +319,7 @@ class FFmpegWrapper:
             cmd.extend(video_encode_args(maj_codec, use_nvenc, speed))
         else:
             cmd.extend(["-c:v", "copy"])
+        cmd.extend(hevc_mp4_tag_args(maj_codec, output_path))
         if maj_acodec:
             if need_a:
                 cmd.extend(["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"])
@@ -345,6 +362,7 @@ class FFmpegWrapper:
         if has_audio:
             cmd.extend(["-map", "[a]"])
         cmd.extend(video_encode_args(codec, use_nvenc, speed))
+        cmd.extend(hevc_mp4_tag_args(resolve_encoder(codec, use_nvenc), output))
         if has_audio:
             cmd.extend(["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"])
         cmd.extend(["-movflags", "+faststart", output])
@@ -358,7 +376,9 @@ class FFmpegWrapper:
         cleanup = []
 
         if not re_encode:
-            cmd, list_file = self._concat_copy_cmd(filepaths, output)
+            first_vcodec = infos[0][1]["video"].get("codec") if infos else None
+            cmd, list_file = self._concat_copy_cmd(
+                filepaths, output, vcodec=first_vcodec)
             cleanup.append(list_file)
             return {
                 "steps": [{
@@ -392,7 +412,8 @@ class FFmpegWrapper:
                     "weight": max(info["duration"], 0.1),
                 })
                 concat_inputs.append(part)
-            concat_cmd, list_file = self._concat_copy_cmd(concat_inputs, output)
+            concat_cmd, list_file = self._concat_copy_cmd(
+                concat_inputs, output, vcodec=majority[0])
             cleanup.append(list_file)
             steps.append({
                 "cmd": concat_cmd,
@@ -509,6 +530,23 @@ class FFmpegWorker(QThread):
             self.cleanup.append(temp_file)
         self._cancelled = False
         self._process = None
+        # 诊断日志：由调用方（合并页签）开启，None 表示不记录
+        self.debug_ffmpeg = None
+        self.debug_ffprobe = None
+        self.debug_output = None
+
+    def _debug_post_check(self):
+        """全部步骤成功后：记录中间文件与输出文件的流信息，并做解码测试。"""
+        if not self.debug_ffmpeg:
+            return
+        debug_log.section("合并完成后检查")
+        for step in self.steps:
+            for p in debug_log.read_concat_list(step.get("cmd") or []):
+                if os.path.basename(p).startswith("part_"):
+                    debug_log.log_probe(self.debug_ffprobe, p, "中间转码文件")
+        if self.debug_output:
+            debug_log.log_probe(self.debug_ffprobe, self.debug_output, "最终输出")
+            debug_log.log_decode_test(self.debug_ffmpeg, self.debug_output)
 
     def cancel(self):
         self._cancelled = True
@@ -538,9 +576,18 @@ class FFmpegWorker(QThread):
                     self.finished_signal.emit(False, msg)
                     return
                 done_weight += max(step.get("weight") or 0, 0.1)
+            if self.debug_ffmpeg:
+                debug_log.write("所有步骤执行成功")
+                try:
+                    self._debug_post_check()
+                except Exception as e:
+                    debug_log.write(f"后检查异常: {e}")
             self.progress.emit(100)
             self.finished_signal.emit(True, "完成")
         except Exception as e:
+            if self.debug_ffmpeg:
+                import traceback
+                debug_log.write("Worker 异常:\n" + traceback.format_exc())
             self.finished_signal.emit(False, str(e))
         finally:
             self._cleanup()
@@ -550,6 +597,9 @@ class FFmpegWorker(QThread):
         duration = float(step.get("duration") or 0)
         weight = max(step.get("weight") or 0, 0.1)
         self.log.emit("命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+        if self.debug_ffmpeg:
+            debug_log.write("--- 执行命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+        last_progress = ""
         process = subprocess.Popen(
             cmd,
             stderr=subprocess.PIPE,
@@ -568,6 +618,11 @@ class FFmpegWorker(QThread):
                 line = line.strip()
                 if line:
                     self.log.emit(line)
+                    if self.debug_ffmpeg:
+                        if line.startswith("frame=") or ("time=" in line and "speed=" in line):
+                            last_progress = line  # 进度行只留最后一条
+                        else:
+                            debug_log.write("  ffmpeg> " + line)
                 if "time=" in line:
                     m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
                     if m and duration > 0 and total_weight > 0:
@@ -578,6 +633,10 @@ class FFmpegWorker(QThread):
             process.wait()
         finally:
             self._process = None
+        if self.debug_ffmpeg:
+            if last_progress:
+                debug_log.write("  ffmpeg> (最后进度) " + last_progress)
+            debug_log.write(f"--- 返回码: {process.returncode}")
         if process.returncode == 0:
             return True, "完成"
         return False, f"FFmpeg 返回码: {process.returncode}"

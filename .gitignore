@@ -22,3 +22,4 @@ msyh.ttc
 
 # 内置 FFmpeg 二进制（单文件超过 GitHub 100MB 限制）
 ffmpeg_bin/
+merge_debug_log.txt

@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal, QThread, QSize, QTimer
 from PyQt5.QtGui import QPalette, QColor, QIcon
 
+import debug_log
 from config import Config
 from ffmpeg_core import (
     FFmpegWrapper, FileSorter, FFmpegWorker,
@@ -1142,14 +1143,46 @@ class MergeTab(QWidget):
             audio_bitrate=self.config.get("default_audio_bitrate", 128),
             speed=speed_key_at(self.cmb_speed.currentIndex()),
         )
-        self._run_worker(plan)
+        self._debug_log_start(ff, paths, output, ok, msg, re_encode, plan)
+        self._run_worker(plan, output)
+
+    def _debug_log_start(self, ff, paths, output, ok, msg, re_encode, plan):
+        """把合并前的全部关键信息写入 merge_debug_log.txt。"""
+        try:
+            debug_log.section("开始合并")
+            debug_log.log_environment(ff.ffmpeg, ff.ffprobe)
+            debug_log.write(f"输出文件: {output}")
+            debug_log.write(
+                f"配置: use_nvenc={self.config.get('use_nvenc', True)} "
+                f"default_codec={self.config.get('default_codec', 'hevc_nvenc')} "
+                f"audio_bitrate={self.config.get('default_audio_bitrate', 128)} "
+                f"speed={speed_key_at(self.cmb_speed.currentIndex())}")
+            debug_log.write(f"兼容性检查: ok={ok}  消息={msg}")
+            debug_log.write(f"勾选重编码={self.chk_reencode.isChecked()}  实际重编码={re_encode}")
+            debug_log.write(f"输入文件 {len(paths)} 个（按合并顺序）:")
+            for i, f in enumerate(paths, 1):
+                debug_log.log_probe(ff.ffprobe, f, f"输入#{i}")
+            debug_log.write(f"计划步骤数: {len(plan['steps'])}")
+            for step in plan["steps"]:
+                debug_log.write(f"  步骤: {step.get('label')}")
+                lst = debug_log.read_concat_list(step["cmd"])
+                if lst:
+                    debug_log.write("  concat 清单:")
+                    for p in lst:
+                        debug_log.write(f"    {p}")
+        except Exception as e:
+            debug_log.write(f"写入开始日志异常: {e}")
 
     def sync_speed(self, speed):
         self.cmb_speed.setCurrentIndex(speed_index(speed))
 
-    def _run_worker(self, plan):
+    def _run_worker(self, plan, output=None):
         self.worker = FFmpegWorker(
             steps=plan["steps"], cleanup=plan.get("cleanup"))
+        ff = self._get_ff()
+        self.worker.debug_ffmpeg = ff.ffmpeg
+        self.worker.debug_ffprobe = ff.ffprobe
+        self.worker.debug_output = output
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_signal.connect(self._on_finished)
@@ -1159,6 +1192,7 @@ class MergeTab(QWidget):
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.log.clear()
+        self.log.appendPlainText(f"诊断日志: {debug_log.log_path()}")
         self.worker.start()
 
     def _cancel_merge(self):
@@ -1174,16 +1208,18 @@ class MergeTab(QWidget):
         self.log.appendPlainText(msg)
 
     def _on_finished(self, success, msg):
+        debug_log.write(f"[{'成功' if success else '失败'}] {msg}")
         self.btn_merge.setEnabled(True)
         self.btn_merge.setText("开始合并")
         self.btn_cancel.setVisible(False)
         self.btn_cancel.setEnabled(True)
         self.btn_cancel.setText("取消")
+        log_tip = f"\n\n诊断日志:\n{debug_log.log_path()}"
         if success:
             self.progress.setValue(100)
-            msg_info(self, "成功", f"合并完成\n{msg}")
+            msg_info(self, "成功", f"合并完成\n{msg}{log_tip}")
         else:
-            msg_warn(self, "失败", f"合并失败\n{msg}")
+            msg_warn(self, "失败", f"合并失败\n{msg}{log_tip}")
 
 
 # ==================== 压缩页签 ====================
