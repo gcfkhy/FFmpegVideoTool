@@ -7,10 +7,10 @@ import json
 import os
 import platform
 import subprocess
-import sys
-import tempfile
 import threading
 from datetime import datetime
+
+import paths
 
 LOG_NAME = "merge_debug_log.txt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -29,14 +29,7 @@ def set_enabled(enabled):
 
 
 def _candidate_dirs():
-    if getattr(sys, "frozen", False):
-        yield os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        yield os.path.dirname(os.path.abspath(__file__))
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        yield os.path.join(appdata, "MediaKit")
-    yield tempfile.gettempdir()
+    yield from paths.writable_dirs()
 
 
 def log_path():

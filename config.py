@@ -3,12 +3,7 @@ import os
 import shutil
 import sys
 
-
-def _exe_dir():
-    """exe 所在目录；开发模式下为源码目录"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+import paths
 
 
 def _bundled_ffmpeg(name):
@@ -16,7 +11,7 @@ def _bundled_ffmpeg(name):
 
     优先级：exe 同目录 ffmpeg_bin（便于用户替换升级）> 打包目录里的内置副本。
     """
-    p = os.path.join(_exe_dir(), "ffmpeg_bin", name)
+    p = os.path.join(paths.exe_dir(), "ffmpeg_bin", name)
     if os.path.exists(p):
         return p
     meipass = getattr(sys, "_MEIPASS", None)
@@ -40,22 +35,11 @@ class Config:
         self.data = self._load()
 
     def _is_portable(self):
-        exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-        return os.path.exists(os.path.join(exe_dir, "portable.flag"))
+        return os.path.exists(os.path.join(paths.exe_dir(), "portable.flag"))
 
     def _config_path(self):
         if self._is_portable():
-            exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-            return os.path.join(exe_dir, "config.json")
-        # 兼容更名前的旧版：首次运行时迁移旧配置
-        new_cfg = os.path.join(self._appdata_dir, "config.json")
-        legacy_cfg = os.path.join(self._legacy_appdata_dir, "config.json")
-        if not os.path.exists(new_cfg) and os.path.exists(legacy_cfg):
-            os.makedirs(self._appdata_dir, exist_ok=True)
-            try:
-                shutil.copy(legacy_cfg, new_cfg)
-            except Exception:
-                pass
+            return os.path.join(paths.exe_dir(), "config.json")
         # 兼容更名前的旧版：首次运行时迁移旧配置
         new_cfg = os.path.join(self._appdata_dir, "config.json")
         legacy_cfg = os.path.join(self._legacy_appdata_dir, "config.json")
@@ -70,19 +54,30 @@ class Config:
 
     def _load(self):
         path = self._config_path()
+        loaded = {}
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("配置不是对象")
             except Exception:
-                pass
-        return self._defaults()
+                try:
+                    os.replace(path, path + ".bad")
+                except Exception:
+                    pass
+                loaded = {}
+        return {**self._defaults(), **loaded}
 
     def save(self):
         path = self._config_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
     def _defaults(self):
         return {
