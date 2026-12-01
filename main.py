@@ -23,8 +23,9 @@ from PyQt5.QtGui import QPalette, QColor, QIcon
 import debug_log
 from config import Config
 from ffmpeg_core import (
-    FFmpegWrapper, FileSorter, FFmpegWorker, FlvFixWorker,
-    SPEED_LABELS, speed_index, speed_key_at,
+    FFmpegWrapper, FileSorter, FFmpegWorker, FlvFixWorker, NvencProbeWorker,
+    NVENC_FALLBACK_NOTE, SPEED_LABELS, effective_use_nvenc, speed_index,
+    speed_key_at,
 )
 from flv_hevc_fix import detect_legacy_hevc_flv
 from pdf_tools import (PdfWorker, DOC_EXTS, PDF_EXTS, font_path,
@@ -880,6 +881,7 @@ class MergeTab(QWidget):
         self._orig_paths = []
         self._fix_sources = []
         self._fix_started = 0.0
+        self._nvenc_note = ""
         self._init_ui()
 
     def _init_ui(self):
@@ -1273,10 +1275,13 @@ class MergeTab(QWidget):
             self._reset_merge_buttons()
             msg_warn(self, "提示", "文件编码不一致。勾选「编码不一致时重编码合并」后再试。")
             return
+        requested_nvenc = self.config.get("use_nvenc", True)
+        use_nvenc = effective_use_nvenc(ff, requested_nvenc)
+        self._nvenc_note = NVENC_FALLBACK_NOTE if requested_nvenc and not use_nvenc else ""
         plan = ff.build_merge_plan(
             paths, output, infos, re_encode=re_encode,
             codec=self.config.get("default_codec", "hevc_nvenc"),
-            use_nvenc=self.config.get("use_nvenc", True),
+            use_nvenc=use_nvenc,
             audio_bitrate=self.config.get("default_audio_bitrate", 128),
             speed=speed_key_at(self.cmb_speed.currentIndex()),
         )
@@ -1315,6 +1320,8 @@ class MergeTab(QWidget):
                 f"speed={speed_key_at(self.cmb_speed.currentIndex())}")
             debug_log.write(f"兼容性检查: ok={ok}  消息={msg}")
             debug_log.write(f"勾选重编码={self.chk_reencode.isChecked()}  实际重编码={re_encode}")
+            if self._nvenc_note:
+                debug_log.write(self._nvenc_note)
             debug_log.write(f"输入文件 {len(paths)} 个（按合并顺序）:")
             for i, f in enumerate(paths, 1):
                 debug_log.log_probe(ff.ffprobe, f, f"输入#{i}")
@@ -1353,6 +1360,8 @@ class MergeTab(QWidget):
         if not keep_log:
             self.log.clear()
         self.log.appendPlainText(f"诊断日志: {debug_log.log_path()}")
+        if self._nvenc_note:
+            self.log.appendPlainText(self._nvenc_note)
         self.worker.start()
 
     def _cancel_merge(self):
@@ -1712,6 +1721,14 @@ class CompressTab(QWidget):
             self.config.get("ffmpeg_path", ""),
             self.config.get("ffprobe_path", "")
         )
+        nvenc_note = ""
+        if use_nvenc and not effective_use_nvenc(ff, True):
+            use_nvenc = False
+            if "264" in (codec or ""):
+                codec = "h264"
+            else:
+                codec = "hevc"
+            nvenc_note = NVENC_FALLBACK_NOTE
         cmd, info = ff.build_compress_command(
             input_path, output, target_mb,
             self.file_info["duration"],
@@ -1723,6 +1740,9 @@ class CompressTab(QWidget):
         )
 
         self.log.clear()
+        if nvenc_note:
+            self.log.appendPlainText(nvenc_note)
+            debug_log.write(nvenc_note)
         audio_note = "音频 copy" if info.get("audio_copy") else f"音频 {audio_bitrate} kbps"
         self.log.appendPlainText(
             f"目标大小: {target_mb} MB\n"
@@ -2334,6 +2354,11 @@ class WatermarkTab(QWidget):
         jobs = []
         skipped = 0
         self.log.clear()
+        requested_nvenc = self.config.get("use_nvenc", True)
+        use_nvenc = effective_use_nvenc(FFmpegWrapper(ffmpeg, ffprobe), requested_nvenc)
+        if requested_nvenc and not use_nvenc:
+            self.log.appendPlainText(NVENC_FALLBACK_NOTE)
+            debug_log.write(NVENC_FALLBACK_NOTE)
         probes = probe_videos(ffprobe, files)
         speed = speed_key_at(self.cmb_speed.currentIndex())
         for f, probe in zip(files, probes):
@@ -2355,7 +2380,7 @@ class WatermarkTab(QWidget):
                 frequency_factor=self.spn_freq.value(),
                 video_bitrate_k=self.spn_bitrate.value(),
                 codec=self.config.get("default_codec", "hevc_nvenc"),
-                use_nvenc=self.config.get("use_nvenc", True),
+                use_nvenc=use_nvenc,
                 speed=speed,
             )
             jobs.append((f, temp, not as_new, cmd, dur, extras))
@@ -2518,19 +2543,20 @@ class SettingsTab(QWidget):
         _fix_input_heights(self)
 
     def _check_nvenc(self):
-        ff = FFmpegWrapper(
+        self.lbl_nvenc.setText("检测中…")
+        self.lbl_nvenc.setObjectName("info")
+        self.style().unpolish(self.lbl_nvenc)
+        self.style().polish(self.lbl_nvenc)
+        self._nvenc_worker = NvencProbeWorker(
             self.config.get("ffmpeg_path", ""),
-            self.config.get("ffprobe_path", "")
+            self.config.get("ffprobe_path", ""),
         )
-        if not ff.ffmpeg or not os.path.exists(ff.ffmpeg):
-            self.lbl_nvenc.setText("✗ 未找到 FFmpeg")
-            self.lbl_nvenc.setObjectName("error")
-        elif ff.check_nvenc():
-            self.lbl_nvenc.setText("✓ NVENC 硬件加速可用")
-            self.lbl_nvenc.setObjectName("success")
-        else:
-            self.lbl_nvenc.setText("✗ NVENC 不可用")
-            self.lbl_nvenc.setObjectName("error")
+        self._nvenc_worker.result_ready.connect(self._apply_nvenc_status)
+        self._nvenc_worker.start()
+
+    def _apply_nvenc_status(self, text, object_name):
+        self.lbl_nvenc.setText(text)
+        self.lbl_nvenc.setObjectName(object_name)
         self.style().unpolish(self.lbl_nvenc)
         self.style().polish(self.lbl_nvenc)
 

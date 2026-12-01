@@ -16,6 +16,10 @@ from flv_hevc_fix import FlvFixError, convert_flv
 # Windows 下隐藏子进程的控制台窗口，避免黑框闪烁
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
+# (ffmpeg 绝对路径, encoder) -> 本次进程内的运行时探测结果
+_NVENC_RUNTIME_CACHE = {}
+NVENC_FALLBACK_NOTE = "未检测到可用 NVENC，已改用软件编码（速度较慢）"
+
 # NVENC 预设：p1 最快，p7 最慢。软编映射到 x264/x265 对应档位。
 SPEED_KEYS = ("fastest", "fast", "balanced", "quality")
 SPEED_LABELS = ("最快 (p1)", "较快 (p3)", "均衡 (p4)", "画质 (p6)")
@@ -65,6 +69,24 @@ def resolve_encoder(codec, use_nvenc):
     if use_nvenc:
         return "hevc_nvenc" if hevc else "h264_nvenc"
     return "libx265" if hevc else "libx264"
+
+
+def effective_use_nvenc(ff, requested):
+    """用户打开 NVENC 时再看运行时是否真能用。不改已保存的配置。"""
+    if not requested:
+        return False
+    return bool(ff.probe_nvenc_runtime())
+
+
+def nvenc_status(ff):
+    """设置页文案。(文本, objectName)"""
+    if not ff.ffmpeg or not os.path.exists(ff.ffmpeg):
+        return "✗ 未找到 FFmpeg", "error"
+    if not ff.has_nvenc_encoder():
+        return "✗ 此 FFmpeg 不含 NVENC", "error"
+    if not ff.probe_nvenc_runtime():
+        return "✗ 未检测到可用的 NVIDIA 显卡/驱动，将自动使用软件编码", "warning"
+    return "✓ NVENC 硬件加速可用", "success"
 
 
 def hwaccel_prefix(use_nvenc, keep_on_gpu=False, vcodec=None):
@@ -521,7 +543,8 @@ class FFmpegWrapper:
             "audio_copy": copying_audio,
         }
 
-    def check_nvenc(self):
+    def has_nvenc_encoder(self):
+        """构建是否带了 hevc_nvenc。不代表这台电脑真能用。"""
         if not self.ffmpeg or not os.path.exists(self.ffmpeg):
             return False
         try:
@@ -533,6 +556,35 @@ class FFmpegWrapper:
             return "hevc_nvenc" in result.stdout
         except Exception:
             return False
+
+    def check_nvenc(self):
+        return self.has_nvenc_encoder()
+
+    def probe_nvenc_runtime(self, encoder="hevc_nvenc"):
+        """试编一帧。MEDIAKIT_DISABLE_NVENC=1 时直接视为不可用，且不写入缓存。"""
+        if os.environ.get("MEDIAKIT_DISABLE_NVENC") == "1":
+            return False
+        ffmpeg_key = os.path.abspath(self.ffmpeg) if self.ffmpeg else ""
+        key = (ffmpeg_key, encoder)
+        if key in _NVENC_RUNTIME_CACHE:
+            return _NVENC_RUNTIME_CACHE[key]
+        ok = False
+        if self.ffmpeg and os.path.exists(self.ffmpeg):
+            cmd = [
+                self.ffmpeg, "-nostdin", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x240:r=1:d=1",
+                "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+            ]
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15,
+                    creationflags=NO_WINDOW,
+                )
+                ok = result.returncode == 0
+            except Exception:
+                ok = False
+        _NVENC_RUNTIME_CACHE[key] = ok
+        return ok
 
     @staticmethod
     def format_duration(seconds):
@@ -548,6 +600,21 @@ class FFmpegWrapper:
         if size_bytes >= 1024 ** 3:
             return f"{size_bytes / 1024**3:.2f} GB"
         return f"{size_bytes / 1024**2:.1f} MB"
+
+
+class NvencProbeWorker(QThread):
+    """后台探测 NVENC，避免设置页卡住界面。"""
+
+    result_ready = pyqtSignal(str, str)
+
+    def __init__(self, ffmpeg_path, ffprobe_path):
+        super().__init__()
+        self.ffmpeg_path = ffmpeg_path
+        self.ffprobe_path = ffprobe_path
+
+    def run(self):
+        text, name = nvenc_status(FFmpegWrapper(self.ffmpeg_path, self.ffprobe_path))
+        self.result_ready.emit(text, name)
 
 
 class FFmpegWorker(QThread):
