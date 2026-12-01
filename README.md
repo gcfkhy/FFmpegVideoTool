@@ -4,7 +4,7 @@ Windows 上的本地媒体工具。界面里可以：
 
 - 合并多个视频，编码一致时无损拼接，不一致时重编码对齐
 - 按目标大小压缩视频
-- 处理 PDF：Word 转 PDF、权限、文字水印、图片型 PDF
+- 处理 PDF：Word 转 PDF、PPT 转 PDF（含文件夹批量）、权限、文字水印、图片型 PDF
 - 给视频加文字水印
 
 程序调用同目录 `ffmpeg_bin` 里的 ffmpeg / ffprobe，不上传文件。

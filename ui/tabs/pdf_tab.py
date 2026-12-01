@@ -11,15 +11,16 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 
 from pdf_tools import (
-    PdfWorker, DOC_EXTS, PDF_EXTS, font_path, collect_files, word_to_pdf,
-    set_pdf_permissions, add_text_watermark, convert_to_image_pdf,
+    PdfWorker, DOC_EXTS, PPT_EXTS, PDF_EXTS, font_path, collect_files,
+    word_to_pdf, ppt_to_pdf, set_pdf_permissions, add_text_watermark,
+    convert_to_image_pdf,
 )
 from ui.theme import msg_info, msg_warn
 from ui.widgets import DropLineEdit, _fix_input_heights
 
 # ==================== PDF 工具页签 ====================
 class PdfTab(QWidget):
-    MODE_WORD, MODE_PERM, MODE_WM, MODE_IMG = range(4)
+    MODE_WORD, MODE_PPT, MODE_PERM, MODE_WM, MODE_IMG = range(5)
 
     def __init__(self, config, status_bar, parent=None):
         super().__init__(parent)
@@ -52,7 +53,7 @@ class PdfTab(QWidget):
         self.mode_group_box.setExclusive(True)
         cards = QHBoxLayout()
         cards.setSpacing(10)
-        for i, name in enumerate(["Word 转 PDF", "PDF 权限限制",
+        for i, name in enumerate(["Word 转 PDF", "PPT 转 PDF", "PDF 权限限制",
                                   "PDF 文字水印", "PDF 转图片并加水印"]):
             btn = QPushButton(name)
             btn.setObjectName("modeCard")
@@ -67,6 +68,7 @@ class PdfTab(QWidget):
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         mv.addWidget(self.stack)
         self.stack.addWidget(self._build_word_page())
+        self.stack.addWidget(self._build_ppt_page())
         self.stack.addWidget(self._build_perm_page())
         self.stack.addWidget(self._build_wm_page())
         self.stack.addWidget(self._build_img_page())
@@ -146,6 +148,20 @@ class PdfTab(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         hint = QLabel("需要本机安装 Microsoft Word；自动接受修订并删除批注，"
                       "原 Word 文件不会被修改。输出目录留空时输出到源目录旁的 *_PDF 文件夹")
+        hint.setObjectName("info")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        v.addWidget(hint)
+        v.addStretch()
+        return page
+
+    def _build_ppt_page(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        hint = QLabel("需要本机安装 Microsoft PowerPoint；原 PPT 文件不会被修改。"
+                      "可选单个文件，或选择文件夹递归批量转换 ppt、pptx、pptm。"
+                      "输出目录留空时输出到源目录旁的 *_PDF 文件夹")
         hint.setObjectName("info")
         hint.setWordWrap(True)
         hint.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -290,6 +306,7 @@ class PdfTab(QWidget):
         self.stack.setCurrentIndex(idx)
         hints = {
             self.MODE_WORD: "输出目录留空时，输出到源目录旁的 *_PDF 文件夹",
+            self.MODE_PPT: "输出目录留空时，输出到源目录旁的 *_PDF 文件夹",
             self.MODE_PERM: "输出目录留空时，将覆盖原 PDF 文件",
             self.MODE_WM: "输出目录留空时，将覆盖原 PDF 文件",
             self.MODE_IMG: "输出目录留空时，将覆盖原 PDF 文件",
@@ -303,9 +320,13 @@ class PdfTab(QWidget):
 
     def _browse_file(self):
         last_dir = self.config.get("last_output_dir", "")
-        flt = ("Word 文件 (*.docx *.doc);;所有文件 (*)"
-               if self._current_mode() == self.MODE_WORD
-               else "PDF 文件 (*.pdf);;所有文件 (*)")
+        mode = self._current_mode()
+        if mode == self.MODE_WORD:
+            flt = "Word 文件 (*.docx *.doc);;所有文件 (*)"
+        elif mode == self.MODE_PPT:
+            flt = "PowerPoint 文件 (*.pptx *.ppt *.pptm);;所有文件 (*)"
+        else:
+            flt = "PDF 文件 (*.pdf);;所有文件 (*)"
         files, _ = QFileDialog.getOpenFileNames(self, "选择文件", last_dir, flt)
         if files:
             self.txt_input.setText(files[0])
@@ -324,8 +345,16 @@ class PdfTab(QWidget):
 
     def _start(self):
         mode = self._current_mode()
-        exts = DOC_EXTS if mode == self.MODE_WORD else PDF_EXTS
+        if mode == self.MODE_WORD:
+            exts = DOC_EXTS
+        elif mode == self.MODE_PPT:
+            exts = PPT_EXTS
+        else:
+            exts = PDF_EXTS
         files = collect_files(self._collect_inputs(), exts)
+        if mode == self.MODE_PPT:
+            files = [f for f in files
+                     if not os.path.basename(f).startswith("~$")]
         if not files:
             msg_warn(self, "提示", "未找到待处理的文件")
             return
@@ -334,6 +363,9 @@ class PdfTab(QWidget):
         if mode == self.MODE_WORD:
             task = partial(word_to_pdf, files, out_dir)
             label = "Word 转 PDF"
+        elif mode == self.MODE_PPT:
+            task = partial(ppt_to_pdf, files, out_dir)
+            label = "PPT 转 PDF"
         elif mode == self.MODE_PERM:
             task = partial(set_pdf_permissions, files, out_dir,
                            self.txt_password.text().strip(),
@@ -352,7 +384,7 @@ class PdfTab(QWidget):
                 opacity=self.spn_wm_alpha.value() / 100,
                 angle=self.spn_wm_angle.value())
             label = "PDF 文字水印"
-        else:
+        elif mode == self.MODE_IMG:
             task = partial(
                 convert_to_image_pdf, files, out_dir,
                 text=self.txt_img_text.text().strip() or "水印",

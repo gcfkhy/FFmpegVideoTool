@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PDF/Word 批量处理核心逻辑。
+"""PDF/Word/PPT 批量处理核心逻辑。
 
 移植自 D:\\word转pdf 旧脚本（保持原功能不变），并做以下优化：
 - 面向 GUI：进度回调、取消支持、日志回调
@@ -29,6 +29,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 DOC_EXTS = (".docx", ".doc")
+PPT_EXTS = (".pptx", ".ppt", ".pptm")
 PDF_EXTS = (".pdf",)
 
 
@@ -199,6 +200,103 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
                 word.Quit()
             except Exception:
                 logger.debug("退出 Word 失败", exc_info=True)
+
+
+def _is_office_lock(path):
+    """Office 打开文件时产生的 ~$ 锁文件，不能拿去转换。"""
+    return os.path.basename(path).startswith("~$")
+
+
+# ==================== PPT 转 PDF ====================
+def ppt_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
+    """将 PowerPoint 演示文稿批量导出为 PDF，不修改原文件。
+
+    需要本机安装 Microsoft PowerPoint。files 可以是单个文件，也可以是
+    文件夹递归收集后的列表。out_dir 为空时输出到 源目录+"_PDF"。
+    返回成功数量。
+    """
+    _ensure_pywin32()
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as e:
+        raise RuntimeError(f"pywin32 组件加载失败: {e}")
+
+    files = [f for f in files if not _is_office_lock(f)]
+    total = len(files)
+    if total == 0:
+        return 0
+
+    # 后台线程调用 COM 需要先进入 STA
+    pythoncom.CoInitialize()
+    app = None
+    try:
+        try:
+            app = win32com.client.DispatchEx("PowerPoint.Application")
+        except Exception as e:
+            raise RuntimeError(
+                f"无法启动 Microsoft PowerPoint（{e}）。请确认本机已安装 PowerPoint。"
+            )
+        # 未打开文稿时不能把窗口设为不可见；用 Open 的 WithWindow=False
+        try:
+            app.DisplayAlerts = 1  # ppAlertsNone
+        except Exception:
+            logger.debug("设置 PowerPoint 提示级别失败", exc_info=True)
+
+        ok = 0
+        for idx, src in enumerate(files):
+            if should_cancel and should_cancel():
+                raise OperationCancelled()
+            if report:
+                report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
+
+            out = compute_output(src, None, out_dir, dir_suffix="_PDF", ext=".pdf")
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            pres = None
+            try:
+                # msoTrue=-1, msoFalse=0：只读、不新建副本、不显示窗口
+                pres = app.Presentations.Open(
+                    os.path.abspath(src), -1, 0, 0)
+                _export_ppt_pdf(pres, os.path.abspath(out))
+                ok += 1
+                if log:
+                    log(f"✓ {src} → {out}")
+            except OperationCancelled:
+                raise
+            except Exception as e:
+                if log:
+                    log(f"✗ 转换失败 {os.path.basename(src)}: {e}")
+            finally:
+                if pres is not None:
+                    try:
+                        pres.Close()
+                    except Exception:
+                        logger.debug("关闭演示文稿失败", exc_info=True)
+        return ok
+    finally:
+        if app is not None:
+            try:
+                app.Quit()
+            except Exception:
+                logger.debug("退出 PowerPoint 失败", exc_info=True)
+            app = None
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            logger.debug("释放 COM 失败", exc_info=True)
+
+
+def _export_ppt_pdf(pres, out_path):
+    """导出为 PDF。导出失败时改用另存为 PDF，两种方式都不写回原文件。"""
+    try:
+        pres.ExportAsFixedFormat(out_path, 2)  # ppFixedFormatTypePDF
+        return
+    except Exception as export_err:
+        logger.debug("ExportAsFixedFormat 失败，改用 SaveAs PDF", exc_info=True)
+        try:
+            pres.SaveAs(out_path, 32)  # ppSaveAsPDF
+        except Exception:
+            raise export_err
 
 
 # ==================== PDF 权限限制 ====================
