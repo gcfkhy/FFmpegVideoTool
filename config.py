@@ -92,6 +92,8 @@ class Config:
             "encode_speed": "balanced",
             "last_output_dir": "",
             "theme": "light",
+            "merge_debug_log": True,
+            "merge_decode_test": True,
         }
 
     def get(self, key, default=None):

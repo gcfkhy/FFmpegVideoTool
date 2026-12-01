@@ -14,10 +14,18 @@ from datetime import datetime
 
 LOG_NAME = "merge_debug_log.txt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_MAX_LOG_BYTES = 5 * 1024 * 1024
 _lock = threading.Lock()
 _path_cache = None
 _last_line = None
 _repeat = 0
+_enabled = True
+
+
+def set_enabled(enabled):
+    """关闭后 write/section/log_probe/log_decode_test/log_environment 直接返回。"""
+    global _enabled
+    _enabled = bool(enabled)
 
 
 def _candidate_dirs():
@@ -74,8 +82,29 @@ def flush():
         pass
 
 
+def _rotate_if_needed():
+    """超过 5MB 时 merge_debug_log.txt → .1 → .2，失败不影响主流程。"""
+    try:
+        path = log_path()
+        if not path or not os.path.exists(path):
+            return
+        if os.path.getsize(path) <= _MAX_LOG_BYTES:
+            return
+        previous = path + ".1"
+        oldest = path + ".2"
+        if os.path.exists(oldest):
+            os.remove(oldest)
+        if os.path.exists(previous):
+            os.replace(previous, oldest)
+        os.replace(path, previous)
+    except Exception:
+        pass
+
+
 def write(text=""):
     """写入一行。连续相同的行只保留第一次，其余折叠成「上一行重复 N 次」。"""
+    if not _enabled:
+        return
     global _last_line, _repeat
     try:
         line = str(text)
@@ -91,6 +120,9 @@ def write(text=""):
 
 
 def section(title):
+    if not _enabled:
+        return
+    _rotate_if_needed()
     write("")
     write("=" * 70)
     write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {title}")
@@ -108,6 +140,8 @@ def _run(cmd, timeout=60):
 
 
 def log_environment(ffmpeg, ffprobe):
+    if not _enabled:
+        return
     write(f"系统: {platform.platform()}  Python: {platform.python_version()}")
     write(f"ffmpeg : {ffmpeg}")
     write(f"ffprobe: {ffprobe}")
@@ -118,6 +152,8 @@ def log_environment(ffmpeg, ffprobe):
 
 def log_probe(ffprobe, path, label=""):
     """完整记录一个文件的流信息（编码、标签 tag、像素格式、disposition 等）。"""
+    if not _enabled:
+        return
     write(f"--- ffprobe {label}: {path}")
     try:
         write(f"    文件大小: {os.path.getsize(path)} 字节")
@@ -158,6 +194,8 @@ def log_probe(ffprobe, path, label=""):
 
 def log_decode_test(ffmpeg, path, seconds=5):
     """只解码视频流前几秒，看有没有解码错误（不依赖播放器）。"""
+    if not _enabled:
+        return
     if not ffmpeg or not os.path.exists(path):
         return
     rc, _, err = _run([

@@ -1373,6 +1373,7 @@ class MergeTab(QWidget):
         self.worker.debug_ffmpeg = ff.ffmpeg
         self.worker.debug_ffprobe = ff.ffprobe
         self.worker.debug_output = output
+        self.worker.debug_decode_test = bool(self.config.get("merge_decode_test", True))
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_signal.connect(self._on_finished)
@@ -2846,6 +2847,7 @@ def main():
     app.setStyle("Fusion")
     app.setWindowIcon(_window_icon())
     config = Config()
+    debug_log.set_enabled(bool(config.get("merge_debug_log", True)))
     apply_app_theme(app, config.get("theme", "light"))
     window = MainWindow()
     window.show()

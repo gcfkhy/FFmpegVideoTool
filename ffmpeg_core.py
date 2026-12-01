@@ -696,6 +696,7 @@ class FFmpegWorker(QThread):
         self.debug_ffmpeg = None
         self.debug_ffprobe = None
         self.debug_output = None
+        self.debug_decode_test = True
 
     def _debug_post_check(self):
         """全部步骤成功后：记录中间文件与输出文件的流信息，并做解码测试。"""
@@ -708,7 +709,8 @@ class FFmpegWorker(QThread):
                     debug_log.log_probe(self.debug_ffprobe, p, "中间转码文件")
         if self.debug_output:
             debug_log.log_probe(self.debug_ffprobe, self.debug_output, "最终输出")
-            debug_log.log_decode_test(self.debug_ffmpeg, self.debug_output)
+            if self.debug_decode_test:
+                debug_log.log_decode_test(self.debug_ffmpeg, self.debug_output)
 
     def cancel(self):
         self._cancelled = True
