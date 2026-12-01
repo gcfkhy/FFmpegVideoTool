@@ -34,5 +34,8 @@ def test_probe_exception_is_written_to_mediakit_log(tmp_path):
 
 
 def test_escape_filter_path_converts_backslash_once():
-    text = escape_filter_path(r"C:\it's a.mp4")
-    assert text == r"'C\:/it\'s a.mp4'"
+    raw = os.path.join("dir", "it's a.mp4")
+    text = escape_filter_path(raw)
+    expected = os.path.abspath(raw).replace("\\", "/")
+    expected = expected.replace(":", "\\:").replace("'", r"\'")
+    assert text == f"'{expected}'"

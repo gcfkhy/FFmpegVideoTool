@@ -181,6 +181,9 @@ def command_for_popen(cmd):
 def profile_key(info):
     v = info.get("video") or {}
     a = info.get("audio") or {}
+    pix = v.get("pix_fmt") or ""
+    if not isinstance(pix, str):
+        pix = str(pix)
     return (
         (v.get("codec") or "").lower(),
         int(v.get("width") or 0),
@@ -188,6 +191,7 @@ def profile_key(info):
         (a.get("codec") or "").lower(),
         int(a.get("sample_rate") or 0),
         int(a.get("channels") or 0),
+        pix.lower(),
     )
 
 
@@ -341,13 +345,9 @@ class FFmpegWrapper:
                 return False, f"无法探测文件: {os.path.basename(f)}", []
         if len(infos) < 2:
             return True, "", infos
-        first = infos[0][1]
+        first_key = profile_key(infos[0][1])
         for filepath, info in infos[1:]:
-            if (info["video"]["codec"] != first["video"]["codec"] or
-                info["video"]["width"] != first["video"]["width"] or
-                info["video"]["height"] != first["video"]["height"] or
-                info["audio"]["codec"] != first["audio"]["codec"] or
-                info["audio"]["sample_rate"] != first["audio"]["sample_rate"]):
+            if profile_key(info) != first_key:
                 return False, "文件编码参数不一致，需要重编码合并", infos
         return True, "所有文件编码一致，可无损合并", infos
 
@@ -387,13 +387,18 @@ class FFmpegWrapper:
 
     def _transcode_to_profile_cmd(self, input_path, output_path, info, majority,
                                   use_nvenc, speed, audio_bitrate):
-        maj_codec, maj_w, maj_h, maj_acodec, maj_ar, maj_ch = majority
+        maj_codec, maj_w, maj_h, maj_acodec, maj_ar, maj_ch, maj_pix = majority
         v = info["video"]
         a = info["audio"]
+        file_pix = v.get("pix_fmt") or ""
+        if not isinstance(file_pix, str):
+            file_pix = str(file_pix)
+        file_pix = file_pix.lower()
         need_v = (
             (v.get("codec") or "").lower() != maj_codec
             or int(v.get("width") or 0) != maj_w
             or int(v.get("height") or 0) != maj_h
+            or file_pix != maj_pix
         )
         need_a = (
             (a.get("codec") or "").lower() != maj_acodec
@@ -416,6 +421,8 @@ class FFmpegWrapper:
             ])
         if need_v:
             cmd.extend(video_encode_args(maj_codec, use_nvenc, speed))
+            if maj_pix:
+                cmd.extend(["-pix_fmt", maj_pix])
         else:
             cmd.extend(["-c:v", "copy"])
         cmd.extend(hevc_mp4_tag_args(maj_codec, output_path))
