@@ -985,6 +985,7 @@ class MergeTab(QWidget):
 
         # 日志
         self.log = QPlainTextEdit()
+        self.log.setMaximumBlockCount(2000)
         self.log.setMaximumHeight(140)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
@@ -1562,6 +1563,7 @@ class CompressTab(QWidget):
 
         # 日志
         self.log = QPlainTextEdit()
+        self.log.setMaximumBlockCount(2000)
         self.log.setMaximumHeight(140)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
@@ -1916,6 +1918,7 @@ class PdfTab(QWidget):
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
         self.log = QPlainTextEdit()
+        self.log.setMaximumBlockCount(2000)
         self.log.setMaximumHeight(140)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
@@ -2316,6 +2319,7 @@ class WatermarkTab(QWidget):
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
         self.log = QPlainTextEdit()
+        self.log.setMaximumBlockCount(2000)
         self.log.setMaximumHeight(140)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")

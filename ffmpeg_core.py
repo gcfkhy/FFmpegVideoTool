@@ -790,6 +790,26 @@ class FFmpegWorker(QThread):
         if self.debug_ffmpeg:
             debug_log.write("--- 执行命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         last_progress = ""
+        last_ui = None
+        ui_repeat = 0
+
+        def emit_ui(text):
+            nonlocal last_ui, ui_repeat
+            if last_ui is not None and text == last_ui:
+                ui_repeat += 1
+                return
+            if ui_repeat > 0:
+                self.log.emit(f"（上一行重复 {ui_repeat} 次）")
+                ui_repeat = 0
+            self.log.emit(text)
+            last_ui = text
+
+        def flush_ui():
+            nonlocal ui_repeat
+            if ui_repeat > 0:
+                self.log.emit(f"（上一行重复 {ui_repeat} 次）")
+                ui_repeat = 0
+
         process = subprocess.Popen(
             run_cmd,
             stderr=subprocess.PIPE,
@@ -807,13 +827,17 @@ class FFmpegWorker(QThread):
                     process.kill()
                     return False, "已取消"
                 line = line.strip()
-                if line:
-                    self.log.emit(line)
-                    if self.debug_ffmpeg:
-                        if line.startswith("frame=") or ("time=" in line and "speed=" in line):
-                            last_progress = line  # 进度行只留最后一条
-                        else:
-                            debug_log.write("  ffmpeg> " + line)
+                if not line:
+                    continue
+                # 进度行只推动进度条。诊断日志仍只保留最后一条。
+                is_progress = ("frame=" in line) or ("time=" in line and "speed=" in line)
+                if not is_progress:
+                    emit_ui(line)
+                if self.debug_ffmpeg:
+                    if line.startswith("frame=") or ("time=" in line and "speed=" in line):
+                        last_progress = line
+                    else:
+                        debug_log.write("  ffmpeg> " + line)
                 if "time=" in line:
                     m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
                     if m and duration > 0 and total_weight > 0:
@@ -824,6 +848,7 @@ class FFmpegWorker(QThread):
             process.wait()
         finally:
             self._process = None
+            flush_ui()
             if self.debug_ffmpeg:
                 debug_log.flush()
         if self.debug_ffmpeg:
