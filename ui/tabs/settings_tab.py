@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+import os
+
+from PyQt5.QtWidgets import (
+    QWidget, QVBoxLayout, QGridLayout, QPushButton, QLabel, QComboBox,
+    QSpinBox, QCheckBox, QGroupBox, QScrollArea,
+)
+from PyQt5.QtCore import Qt, pyqtSignal
+
+from ffmpeg_core import NvencProbeWorker, speed_index, speed_key_at
+from ui.theme import msg_info
+from ui.widgets import _fill_speed_combo, _fix_input_heights
+
+# ==================== 设置页签 ====================
+class SettingsTab(QWidget):
+    theme_changed = pyqtSignal(str)
+    settings_saved = pyqtSignal()
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self._init_ui()
+        self._load_settings()
+
+    def _init_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("pageContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(14)
+
+        appear = QGroupBox("外观")
+        a_layout = QGridLayout(appear)
+        a_layout.setContentsMargins(0, 0, 0, 0)
+        a_layout.setHorizontalSpacing(12)
+        a_layout.setVerticalSpacing(12)
+        a_layout.addWidget(QLabel("界面主题:"), 0, 0)
+        self.cmb_theme = QComboBox()
+        self.cmb_theme.addItems(["浅色", "深色"])
+        a_layout.addWidget(self.cmb_theme, 0, 1)
+        a_layout.setColumnStretch(1, 1)
+        layout.addWidget(appear)
+
+        # 默认设置
+        defaults_group = QGroupBox("默认设置")
+        d_layout = QGridLayout(defaults_group)
+        d_layout.setContentsMargins(0, 0, 0, 0)
+        d_layout.setHorizontalSpacing(12)
+        d_layout.setVerticalSpacing(12)
+        d_layout.addWidget(QLabel("默认视频编码:"), 0, 0)
+        self.cmb_codec = QComboBox()
+        self.cmb_codec.addItems(["HEVC NVENC", "H.264 NVENC", "HEVC 软解", "H.264 软解"])
+        d_layout.addWidget(self.cmb_codec, 0, 1)
+        d_layout.addWidget(QLabel("默认音频码率:"), 1, 0)
+        self.spn_audio = QSpinBox()
+        self.spn_audio.setRange(32, 512)
+        self.spn_audio.setValue(128)
+        self.spn_audio.setSuffix(" kbps")
+        d_layout.addWidget(self.spn_audio, 1, 1)
+        d_layout.addWidget(QLabel("默认编码速度:"), 2, 0)
+        self.cmb_speed = QComboBox()
+        _fill_speed_combo(self.cmb_speed, self.config)
+        d_layout.addWidget(self.cmb_speed, 2, 1)
+        speed_hint = QLabel("最快 p1 / 较快 p3 / 均衡 p4 / 画质 p6，数字越小越快")
+        speed_hint.setObjectName("info")
+        d_layout.addWidget(speed_hint, 3, 0, 1, 2)
+        self.chk_nvenc = QCheckBox("默认使用 NVENC 硬件加速")
+        d_layout.addWidget(self.chk_nvenc, 4, 0, 1, 2)
+        d_layout.setColumnStretch(1, 1)
+        layout.addWidget(defaults_group)
+
+        # 运行状态
+        status_group = QGroupBox("运行状态")
+        s_layout = QVBoxLayout(status_group)
+        s_layout.setContentsMargins(0, 0, 0, 0)
+        s_layout.setSpacing(10)
+        self.lbl_nvenc = QLabel()
+        self.lbl_nvenc.setObjectName("info")
+        s_layout.addWidget(self.lbl_nvenc)
+        hint = QLabel("程序已内置 FFmpeg，无需配置。"
+                      "如需更换版本，可将 ffmpeg.exe / ffprobe.exe "
+                      "放入程序同目录的 ffmpeg_bin 文件夹")
+        hint.setObjectName("info")
+        hint.setWordWrap(True)
+        s_layout.addWidget(hint)
+        layout.addWidget(status_group)
+
+        # 保存
+        self.btn_save = QPushButton("保存设置")
+        self.btn_save.setObjectName("primary")
+        self.btn_save.setMinimumHeight(44)
+        layout.addWidget(self.btn_save)
+        layout.addStretch()
+
+        # 信号
+        self.btn_save.clicked.connect(self._save)
+        self.cmb_theme.currentIndexChanged.connect(self._on_theme_combo)
+
+        # 内容装入滚动区域后，再统一输入控件高度
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        _fix_input_heights(self)
+
+    def _check_nvenc(self):
+        self.lbl_nvenc.setText("检测中…")
+        self.lbl_nvenc.setObjectName("info")
+        self.style().unpolish(self.lbl_nvenc)
+        self.style().polish(self.lbl_nvenc)
+        self._nvenc_worker = NvencProbeWorker(
+            self.config.get("ffmpeg_path", ""),
+            self.config.get("ffprobe_path", ""),
+        )
+        self._nvenc_worker.result_ready.connect(self._apply_nvenc_status)
+        self._nvenc_worker.start()
+
+    def _apply_nvenc_status(self, text, object_name):
+        self.lbl_nvenc.setText(text)
+        self.lbl_nvenc.setObjectName(object_name)
+        self.style().unpolish(self.lbl_nvenc)
+        self.style().polish(self.lbl_nvenc)
+
+    def _load_settings(self):
+        codec = self.config.get("default_codec", "hevc_nvenc")
+        codec_map = {"hevc_nvenc": 0, "h264_nvenc": 1, "hevc": 2, "h264": 3}
+        self.cmb_codec.setCurrentIndex(codec_map.get(codec, 0))
+        self.spn_audio.setValue(self.config.get("default_audio_bitrate", 128))
+        self.cmb_speed.setCurrentIndex(
+            speed_index(self.config.get("encode_speed", "balanced")))
+        self.chk_nvenc.setChecked(self.config.get("use_nvenc", True))
+        self.sync_theme(self.config.get("theme", "light"))
+        self._check_nvenc()
+
+    def sync_theme(self, name):
+        self.cmb_theme.blockSignals(True)
+        self.cmb_theme.setCurrentIndex(0 if name != "dark" else 1)
+        self.cmb_theme.blockSignals(False)
+
+    def _on_theme_combo(self, idx):
+        self.theme_changed.emit("light" if idx == 0 else "dark")
+
+    def _save(self):
+        codec_map = {0: "hevc_nvenc", 1: "h264_nvenc", 2: "hevc", 3: "h264"}
+        self.config.set("default_codec", codec_map.get(self.cmb_codec.currentIndex(), "hevc_nvenc"))
+        self.config.set("default_audio_bitrate", self.spn_audio.value())
+        self.config.set("use_nvenc", self.chk_nvenc.isChecked())
+        self.config.set("encode_speed", speed_key_at(self.cmb_speed.currentIndex()))
+        self.settings_saved.emit()
+        msg_info(self, "成功", "设置已保存")
