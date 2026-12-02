@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 import os
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGridLayout, QPushButton, QLabel, QComboBox,
     QSpinBox, QCheckBox, QGroupBox, QScrollArea,
 )
-from PyQt5.QtCore import Qt, pyqtSignal
+from PySide6.QtCore import Qt, Signal
 
 from ffmpeg_core import NvencProbeWorker, speed_index, speed_key_at
 from ui.theme import msg_info
@@ -13,8 +13,8 @@ from ui.widgets import _fill_speed_combo, _fix_input_heights
 
 # ==================== 设置页签 ====================
 class SettingsTab(QWidget):
-    theme_changed = pyqtSignal(str)
-    settings_saved = pyqtSignal()
+    theme_changed = Signal(str)
+    settings_saved = Signal()
 
     def __init__(self, config, parent=None):
         super().__init__(parent)

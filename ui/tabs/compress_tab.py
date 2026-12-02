@@ -2,12 +2,12 @@
 import os
 import shutil
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea,
 )
-from PyQt5.QtCore import Qt
+from PySide6.QtCore import Qt
 
 import debug_log
 from ffmpeg_core import (

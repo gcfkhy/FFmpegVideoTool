@@ -2,13 +2,13 @@
 import os
 from functools import partial
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QStackedWidget,
     QButtonGroup, QSizePolicy,
 )
-from PyQt5.QtCore import Qt
+from PySide6.QtCore import Qt
 
 from pdf_tools import (
     PdfWorker, DOC_EXTS, PPT_EXTS, PDF_EXTS, font_path, collect_files,

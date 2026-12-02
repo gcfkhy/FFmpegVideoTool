@@ -2,8 +2,8 @@
 import os
 import tempfile
 
-from PyQt5.QtWidgets import QMessageBox
-from PyQt5.QtGui import QPalette, QColor
+from PySide6.QtWidgets import QMessageBox
+from PySide6.QtGui import QPalette, QColor
 
 APP_NAME = "媒体工具箱"
 APP_TAGLINE = "视频 · PDF · 本地处理"
@@ -710,15 +710,15 @@ def _style_dialog(box):
 
 def msg_info(parent, title, text):
     return _style_dialog(QMessageBox(
-        QMessageBox.Information, title, text, QMessageBox.Ok, parent)).exec_()
+        QMessageBox.Information, title, text, QMessageBox.Ok, parent)).exec()
 
 
 def msg_warn(parent, title, text):
     return _style_dialog(QMessageBox(
-        QMessageBox.Warning, title, text, QMessageBox.Ok, parent)).exec_()
+        QMessageBox.Warning, title, text, QMessageBox.Ok, parent)).exec()
 
 
 def msg_question(parent, title, text,
                  buttons=QMessageBox.Yes | QMessageBox.No):
     return _style_dialog(QMessageBox(
-        QMessageBox.Question, title, text, buttons, parent)).exec_()
+        QMessageBox.Question, title, text, buttons, parent)).exec()

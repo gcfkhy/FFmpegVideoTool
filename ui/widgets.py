@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 import os
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
     QComboBox, QSpinBox, QDoubleSpinBox, QAbstractItemView, QButtonGroup,
     QSizePolicy,
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QSize
-from PyQt5.QtGui import QIcon
+from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtGui import QIcon
 
 from ffmpeg_core import SPEED_LABELS, speed_index
 from ui.theme import APP_NAME, APP_TAGLINE
@@ -21,15 +21,15 @@ def _fill_speed_combo(cmb, config):
 def _fix_input_heights(widget):
     """QSS 的 min-height 不参与布局计算，会导致控件重叠，
     这里统一用固定高度，保证行距正常。"""
-    for w in widget.findChildren((QLineEdit, QComboBox, QSpinBox,
-                                  QDoubleSpinBox)):
-        w.setFixedHeight(36)
+    for kind in (QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox):
+        for w in widget.findChildren(kind):
+            w.setFixedHeight(36)
 
 # ==================== 自定义控件 ====================
 class FileListWidget(QListWidget):
     """支持外部文件拖放和内部拖拽排序的列表控件"""
-    files_dropped = pyqtSignal(list)
-    reordered = pyqtSignal()
+    files_dropped = Signal(list)
+    reordered = Signal()
 
     def __init__(self, parent=None, empty_text="拖拽文件到此处\n或点击「添加文件」"):
         super().__init__(parent)
@@ -93,7 +93,7 @@ class FileListWidget(QListWidget):
 
 class DropLineEdit(QLineEdit):
     """支持拖放文件的单行输入框"""
-    file_dropped = pyqtSignal(str)
+    file_dropped = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -125,8 +125,8 @@ class DropLineEdit(QLineEdit):
 
 # ==================== 左侧导航 ====================
 class NavRail(QWidget):
-    page_changed = pyqtSignal(int)
-    theme_toggled = pyqtSignal()
+    page_changed = Signal(int)
+    theme_toggled = Signal()
 
     def __init__(self, icons, parent=None):
         super().__init__(parent)

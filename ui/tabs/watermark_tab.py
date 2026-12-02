@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 import os
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QLineEdit, QListWidgetItem, QComboBox, QSpinBox, QCheckBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QMessageBox,
 )
-from PyQt5.QtCore import Qt
+from PySide6.QtCore import Qt
 
 import debug_log
 from app_log import logger

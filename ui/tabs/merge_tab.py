@@ -4,12 +4,12 @@ import shutil
 import tempfile
 import time
 
-from PyQt5.QtWidgets import (
+from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QLineEdit, QListWidgetItem, QComboBox, QCheckBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea,
 )
-from PyQt5.QtCore import Qt
+from PySide6.QtCore import Qt
 
 import debug_log
 from ffmpeg_core import (

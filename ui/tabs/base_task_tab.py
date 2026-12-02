@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """合并与压缩页签共用的进度、日志和取消状态。"""
-from PyQt5.QtWidgets import QWidget, QFileDialog
+from PySide6.QtWidgets import QWidget, QFileDialog
 
 from ui.theme import msg_info, msg_warn
 

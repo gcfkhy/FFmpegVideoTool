@@ -9,7 +9,7 @@ import time
 from collections import Counter
 from datetime import datetime
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PySide6.QtCore import QThread, Signal
 
 import debug_log
 from app_log import logger
@@ -649,7 +649,7 @@ class FFmpegWrapper:
 class CompatCheckWorker(QThread):
     """后台检查合并文件是否同一套编码。过期结果由序号丢弃。"""
 
-    result_ready = pyqtSignal(int, bool, str, object)
+    result_ready = Signal(int, bool, str, object)
 
     def __init__(self, wrapper, filepaths, seq):
         super().__init__()
@@ -665,7 +665,7 @@ class CompatCheckWorker(QThread):
 class NvencProbeWorker(QThread):
     """后台探测 NVENC，避免设置页卡住界面。"""
 
-    result_ready = pyqtSignal(str, str)
+    result_ready = Signal(str, str)
 
     def __init__(self, ffmpeg_path, ffprobe_path):
         super().__init__()
@@ -680,9 +680,9 @@ class NvencProbeWorker(QThread):
 class FFmpegWorker(QThread):
     """在后台线程运行 FFmpeg，支持单命令或多步骤任务。"""
 
-    progress = pyqtSignal(int)
-    log = pyqtSignal(str)
-    finished_signal = pyqtSignal(bool, str)
+    progress = Signal(int)
+    log = Signal(str)
+    finished_signal = Signal(bool, str)
 
     def __init__(self, cmd=None, duration=0, temp_file=None, steps=None,
                  cleanup=None, outputs=None):
@@ -888,9 +888,9 @@ class FFmpegWorker(QThread):
 class FlvFixWorker(QThread):
     """把旧式 HEVC FLV 改写成标准增强版 FLV，不重新编码。"""
 
-    progress = pyqtSignal(int)
-    log = pyqtSignal(str)
-    finished_signal = pyqtSignal(bool, str, list)
+    progress = Signal(int)
+    log = Signal(str)
+    finished_signal = Signal(bool, str, list)
 
     def __init__(self, filepaths, temp_dir):
         super().__init__()

@@ -13,7 +13,7 @@ import os
 import io
 import sys
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PySide6.QtCore import QThread, Signal
 
 from app_log import logger
 
@@ -508,9 +508,9 @@ def convert_to_image_pdf(files, out_dir="", text="示例水印文字", font=None
 class PdfWorker(QThread):
     """在后台线程执行 pdf_tools 的批处理任务"""
 
-    progress = pyqtSignal(int)
-    log = pyqtSignal(str)
-    finished_signal = pyqtSignal(bool, str)
+    progress = Signal(int)
+    log = Signal(str)
+    finished_signal = Signal(bool, str)
 
     def __init__(self, task, label, parent=None):
         super().__init__(parent)
