@@ -405,9 +405,12 @@ class FFmpegWrapper:
             or int(a.get("sample_rate") or 0) != maj_ar
             or int(a.get("channels") or 0) != maj_ch
         )
-        keep_on_gpu = use_nvenc and need_v and not (
-            int(v.get("width") or 0) != maj_w or int(v.get("height") or 0) != maj_h
+        same_size = (
+            int(v.get("width") or 0) == maj_w
+            and int(v.get("height") or 0) == maj_h
         )
+        # cuda 帧不能再套 -pix_fmt；像素格式不同时必须回到系统内存
+        keep_on_gpu = use_nvenc and need_v and same_size and file_pix == maj_pix
         cmd = [self.ffmpeg, "-y"]
         if need_v:
             cmd.extend(hwaccel_prefix(
@@ -421,7 +424,7 @@ class FFmpegWrapper:
             ])
         if need_v:
             cmd.extend(video_encode_args(maj_codec, use_nvenc, speed))
-            if maj_pix:
+            if file_pix != maj_pix and maj_pix:
                 cmd.extend(["-pix_fmt", maj_pix])
         else:
             cmd.extend(["-c:v", "copy"])
