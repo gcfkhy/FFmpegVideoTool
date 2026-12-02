@@ -12,5 +12,5 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 libegl1 libxkbcommon-x11-0
-      - run: pip install PyQt5 pytest
+      - run: pip install -r requirements.txt pytest
       - run: QT_QPA_PLATFORM=offscreen python -m pytest tests -q

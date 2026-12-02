@@ -114,9 +114,10 @@ def _install_com(monkeypatch, com):
         client = types.ModuleType("win32com.client")
         win32 = types.ModuleType("win32com")
         pythoncom = types.ModuleType("pythoncom")
-        sys.modules["win32com"] = win32
-        sys.modules["win32com.client"] = client
-        sys.modules["pythoncom"] = pythoncom
+        win32.client = client
+        monkeypatch.setitem(sys.modules, "win32com", win32)
+        monkeypatch.setitem(sys.modules, "win32com.client", client)
+        monkeypatch.setitem(sys.modules, "pythoncom", pythoncom)
     monkeypatch.setattr(client, "DispatchEx", com.DispatchEx, raising=False)
     monkeypatch.setattr(pythoncom, "CoInitialize", com.CoInitialize, raising=False)
     monkeypatch.setattr(pythoncom, "CoUninitialize", com.CoUninitialize, raising=False)
