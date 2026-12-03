@@ -3,10 +3,12 @@ import os
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
-    QLineEdit, QListWidgetItem, QComboBox, QSpinBox, QCheckBox, QProgressBar,
+    QLineEdit, QComboBox, QSpinBox, QCheckBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QMessageBox,
+    QColorDialog, QSizePolicy,
 )
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 
 import debug_log
 from app_log import logger
@@ -20,7 +22,10 @@ from video_watermark import (
     build_command, suggest_output,
 )
 from ui.theme import msg_info, msg_warn, msg_question
-from ui.widgets import FileListWidget, _fill_speed_combo, _fix_input_heights
+from ui.widgets import (
+    FileListWidget, _fill_speed_combo, _fix_input_heights,
+    form_label, set_role, hug_cards, make_media_item, schedule_durations,
+)
 
 # ==================== 视频水印页签 ====================
 class WatermarkTab(QWidget):
@@ -42,20 +47,24 @@ class WatermarkTab(QWidget):
         content = QWidget()
         content.setObjectName("pageContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
 
         # 文件卡片
         file_group = QGroupBox("文件列表")
         f_layout = QVBoxLayout(file_group)
         f_layout.setContentsMargins(0, 0, 0, 0)
-        f_layout.setSpacing(10)
+        f_layout.setSpacing(8)
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
         self.btn_add = QPushButton("＋ 添加文件")
         self.btn_add_dir = QPushButton("＋ 添加目录")
         self.btn_remove = QPushButton("－ 删除选中")
         self.btn_clear = QPushButton("× 清空")
+        for btn in (self.btn_add, self.btn_add_dir):
+            set_role(btn, "secondary")
+        for btn in (self.btn_remove, self.btn_clear):
+            set_role(btn, "danger")
         for btn in (self.btn_add, self.btn_add_dir, self.btn_remove,
                     self.btn_clear):
             toolbar.addWidget(btn)
@@ -69,7 +78,7 @@ class WatermarkTab(QWidget):
         # 文件列表
         self.file_list = FileListWidget(
             empty_text="拖拽视频到此处\n或点击「添加文件」")
-        self.file_list.setMinimumHeight(200)
+        self.file_list.setMinimumHeight(144)
         f_layout.addWidget(self.file_list, 1)
         layout.addWidget(file_group)
 
@@ -77,62 +86,91 @@ class WatermarkTab(QWidget):
         params = QGroupBox("水印设置")
         g = QGridLayout(params)
         g.setContentsMargins(0, 0, 0, 0)
-        g.setHorizontalSpacing(12)
-        g.setVerticalSpacing(12)
-        g.addWidget(QLabel("水印文字:"), 0, 0)
+        g.setHorizontalSpacing(16)
+        g.setVerticalSpacing(8)
+        g.addWidget(form_label("水印文字:"), 0, 0)
         self.txt_text = QLineEdit("示例水印文字")
         g.addWidget(self.txt_text, 0, 1)
-        g.addWidget(QLabel("颜色:"), 0, 2)
+        g.addWidget(form_label("颜色:"), 0, 2)
         self.txt_color = QLineEdit("#FF0000")
-        g.addWidget(self.txt_color, 0, 3)
-        g.addWidget(QLabel("字号:"), 1, 0)
+        self.btn_color = QPushButton()
+        self.btn_color.setFixedSize(40, 40)
+        self.btn_color.setCursor(Qt.PointingHandCursor)
+        self.btn_color.setToolTip("点击选取颜色")
+        color_row = QHBoxLayout()
+        color_row.setSpacing(8)
+        color_row.setContentsMargins(0, 0, 0, 0)
+        color_row.addWidget(self.btn_color)
+        color_row.addWidget(self.txt_color, 1)
+        g.addLayout(color_row, 0, 3)
+        g.addWidget(form_label("字号:"), 1, 0)
         self.spn_size = QSpinBox()
         self.spn_size.setRange(8, 200)
         self.spn_size.setValue(40)
         g.addWidget(self.spn_size, 1, 1)
-        g.addWidget(QLabel("透明度(%):"), 1, 2)
+        g.addWidget(form_label("透明度(%):"), 1, 2)
         self.spn_alpha = QSpinBox()
         self.spn_alpha.setRange(5, 100)
         self.spn_alpha.setValue(30)
         g.addWidget(self.spn_alpha, 1, 3)
-        g.addWidget(QLabel("出现频率:"), 2, 0)
+        g.addWidget(form_label("出现频率:"), 2, 0, alignment=Qt.AlignTop)
         self.spn_freq = QSpinBox()
         self.spn_freq.setRange(1, 30)
         self.spn_freq.setValue(7)
-        g.addWidget(self.spn_freq, 2, 1)
-        g.addWidget(QLabel("视频码率:"), 2, 2)
+        # 与 video_watermark.generate_positions 相同：间隔 = clamp(180/因子, 30, 180) 秒
+        self.spn_freq.setToolTip("数值越大出现越密。间隔为 180÷数值 秒，并限制在 30–180 秒。")
+        self.lbl_freq = QLabel()
+        self.lbl_freq.setObjectName("info")
+        freq_wrap = QWidget()
+        freq_lay = QVBoxLayout(freq_wrap)
+        freq_lay.setContentsMargins(0, 0, 0, 0)
+        freq_lay.setSpacing(8)
+        freq_lay.addWidget(self.spn_freq)
+        freq_lay.addWidget(self.lbl_freq)
+        g.addWidget(freq_wrap, 2, 1)
+        g.addWidget(form_label("视频码率:"), 2, 2, alignment=Qt.AlignTop)
         self.spn_bitrate = QSpinBox()
         self.spn_bitrate.setRange(500, 50000)
         self.spn_bitrate.setValue(2000)
         self.spn_bitrate.setSuffix(" kbps")
-        g.addWidget(self.spn_bitrate, 2, 3)
-        g.addWidget(QLabel("编码速度:"), 3, 0)
+        g.addWidget(self.spn_bitrate, 2, 3, alignment=Qt.AlignTop)
+        g.addWidget(form_label("编码速度:"), 3, 0)
         self.cmb_speed = QComboBox()
         _fill_speed_combo(self.cmb_speed, self.config)
         g.addWidget(self.cmb_speed, 3, 1)
         self.chk_skip = QCheckBox("跳过已加水印的视频（按元数据标记识别）")
         self.chk_skip.setChecked(True)
-        g.addWidget(self.chk_skip, 4, 0, 1, 2)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(QLabel("输出方式:"))
+        g.addWidget(self.chk_skip, 4, 0, 1, 4)
         self.cmb_output = QComboBox()
         self.cmb_output.addItems(["替换原文件", "另存为新文件"])
-        row.addWidget(self.cmb_output)
-        row.addStretch()
-        g.addLayout(row, 4, 2, 1, 2)
+        self.lbl_replace_warn = QLabel("将覆盖原文件")
+        self.lbl_replace_warn.setObjectName("warning")
+        self.lbl_replace_warn.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        out_wrap = QWidget()
+        row = QHBoxLayout(out_wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(self.cmb_output, 1)
+        row.addWidget(self.lbl_replace_warn)
+        g.addWidget(form_label("输出方式:"), 5, 0)
+        g.addWidget(out_wrap, 5, 1, 1, 3)
         g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+        self._sync_freq_hint(self.spn_freq.value())
+        self._sync_color_swatch()
+        self._sync_output_warning()
         layout.addWidget(params)
 
         # 开始按钮 + 取消按钮
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
         self.btn_start = QPushButton("开始加水印")
         self.btn_start.setObjectName("primary")
-        self.btn_start.setMinimumHeight(44)
+        self.btn_start.setMinimumHeight(40)
+        self.btn_start.setCursor(Qt.PointingHandCursor)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setObjectName("cancel")
-        self.btn_cancel.setMinimumHeight(44)
+        self.btn_cancel.setMinimumHeight(40)
         self.btn_cancel.setVisible(False)
         btn_row.addWidget(self.btn_start, 1)
         btn_row.addWidget(self.btn_cancel)
@@ -140,14 +178,17 @@ class WatermarkTab(QWidget):
 
         # 进度与日志
         self.progress = QProgressBar()
-        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("%p%")
         layout.addWidget(self.progress)
         self.log = QPlainTextEdit()
         self.log.setMaximumBlockCount(2000)
-        self.log.setMaximumHeight(140)
+        self.log.setMinimumHeight(120)
+        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
-        layout.addWidget(self.log)
+        layout.addWidget(self.log, 1)
 
         # 信号
         self.btn_add.clicked.connect(self._add_files)
@@ -157,11 +198,17 @@ class WatermarkTab(QWidget):
         self.btn_start.clicked.connect(self._start)
         self.btn_cancel.clicked.connect(self._cancel)
         self.file_list.files_dropped.connect(self._add_paths)
+        self.btn_color.clicked.connect(self._pick_watermark_color)
+        self.txt_color.textChanged.connect(self._sync_color_swatch)
+        self.spn_freq.valueChanged.connect(self._sync_freq_hint)
+        self.cmb_output.currentIndexChanged.connect(self._sync_output_warning)
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        hug_cards(content)
         _fix_input_heights(content)
 
         # 内容装入滚动区域，窗口不够高时可滚动，避免卡片被挤压导致控件重叠
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
 
     def _add_files(self):
         last_dir = self.config.get("last_output_dir", "")
@@ -183,9 +230,8 @@ class WatermarkTab(QWidget):
         for f in collect_videos(paths):
             if f in existing:
                 continue
-            item = QListWidgetItem(f"{os.path.basename(f)}")
-            item.setData(Qt.UserRole, f)
-            self.file_list.addItem(item)
+            self.file_list.addItem(make_media_item(f))
+        schedule_durations(self.file_list, self.config)
 
     def _remove_selected(self):
         for item in reversed(self.file_list.selectedItems()):
@@ -267,7 +313,7 @@ class WatermarkTab(QWidget):
         self.worker.log.connect(self.log.appendPlainText)
         self.worker.finished_signal.connect(self._on_finished)
         self.btn_start.setEnabled(False)
-        self.btn_start.setText("处理中...")
+        self.btn_start.setText("处理中…")
         self.btn_cancel.setVisible(True)
         self.progress.setVisible(True)
         self.progress.setValue(0)
@@ -277,6 +323,41 @@ class WatermarkTab(QWidget):
 
     def sync_speed(self, speed):
         self.cmb_speed.setCurrentIndex(speed_index(speed))
+
+    def refresh_theme_chrome(self):
+        self.file_list.refresh_empty_icon()
+        self.file_list.viewport().update()
+        self._sync_color_swatch()
+
+    def _sync_freq_hint(self, value):
+        # 与 generate_positions 里的 interval 公式一致，只用于界面说明。
+        interval = max(30, min(180, 180 / max(int(value), 1)))
+        self.lbl_freq.setText("约每 %d 秒出现一次" % int(interval))
+
+    def _sync_output_warning(self, _index=None):
+        self.lbl_replace_warn.setVisible(self.cmb_output.currentIndex() == 0)
+
+    def _sync_color_swatch(self, *_args):
+        from ui.theme import THEMES, UI_THEME
+
+        theme = THEMES.get(UI_THEME, THEMES["light"])
+        color = QColor(self.txt_color.text().strip())
+        if not color.isValid():
+            color = QColor("#FF0000")
+        self.btn_color.setStyleSheet(
+            "QPushButton { background-color: %s; border: 1px solid %s; "
+            "border-radius: 8px; padding: 0px; min-height: 0px; }"
+            "QPushButton:hover { border-color: %s; }"
+            % (color.name(), theme["BORDER"], theme["ACCENT"])
+        )
+
+    def _pick_watermark_color(self):
+        current = QColor(self.txt_color.text().strip())
+        if not current.isValid():
+            current = QColor("#FF0000")
+        picked = QColorDialog.getColor(current, self, "选择水印颜色")
+        if picked.isValid():
+            self.txt_color.setText(picked.name().upper())
 
     def _cancel(self):
         if self.worker and self.worker.isRunning():

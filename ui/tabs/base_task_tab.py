@@ -34,7 +34,7 @@ class BaseTaskTab(QWidget):
     def _arm_running_ui(self):
         button = self.start_button()
         button.setEnabled(False)
-        button.setText("处理中...")
+        button.setText("处理中…")
         self.btn_cancel.setVisible(True)
         self.btn_cancel.setEnabled(True)
         self.btn_cancel.setText("取消")

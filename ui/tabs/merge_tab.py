@@ -6,8 +6,8 @@ import time
 
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QLineEdit, QListWidgetItem, QComboBox, QCheckBox, QProgressBar,
-    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea,
+    QLineEdit, QComboBox, QCheckBox, QProgressBar,
+    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QSizePolicy,
 )
 from PySide6.QtCore import Qt
 
@@ -19,7 +19,10 @@ from ffmpeg_core import (
 from flv_hevc_fix import detect_legacy_hevc_flv
 from ui.tabs.base_task_tab import BaseTaskTab
 from ui.theme import msg_info, msg_warn
-from ui.widgets import FileListWidget, _fill_speed_combo, _fix_input_heights
+from ui.widgets import (
+    FileListWidget, _fill_speed_combo, _fix_input_heights,
+    form_label, set_role, hug_cards, make_media_item, schedule_durations,
+)
 
 # ==================== 合并页签 ====================
 class MergeTab(BaseTaskTab):
@@ -53,14 +56,14 @@ class MergeTab(BaseTaskTab):
         content = QWidget()
         content.setObjectName("pageContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
 
         # 文件卡片
         file_group = QGroupBox("文件列表")
         f_layout = QVBoxLayout(file_group)
         f_layout.setContentsMargins(0, 0, 0, 0)
-        f_layout.setSpacing(10)
+        f_layout.setSpacing(8)
 
         # 工具栏
         toolbar = QHBoxLayout()
@@ -71,6 +74,10 @@ class MergeTab(BaseTaskTab):
         self.btn_up = QPushButton("↑ 上移")
         self.btn_down = QPushButton("↓ 下移")
         self.btn_sort = QPushButton("⇅ 自动排序")
+        for btn in (self.btn_add, self.btn_up, self.btn_down, self.btn_sort):
+            set_role(btn, "secondary")
+        for btn in (self.btn_remove, self.btn_clear):
+            set_role(btn, "danger")
         for btn in (self.btn_add, self.btn_remove, self.btn_clear):
             toolbar.addWidget(btn)
         toolbar.addStretch()
@@ -86,7 +93,7 @@ class MergeTab(BaseTaskTab):
         # 文件列表
         self.file_list = FileListWidget(
             empty_text="拖拽视频到此处\n或点击「添加文件」")
-        self.file_list.setMinimumHeight(240)
+        self.file_list.setMinimumHeight(168)
         f_layout.addWidget(self.file_list, 1)
         layout.addWidget(file_group)
 
@@ -94,12 +101,13 @@ class MergeTab(BaseTaskTab):
         out_group = QGroupBox("输出")
         o_layout = QVBoxLayout(out_group)
         o_layout.setContentsMargins(0, 0, 0, 0)
-        o_layout.setSpacing(10)
+        o_layout.setSpacing(8)
         out_layout = QHBoxLayout()
-        out_layout.setSpacing(10)
-        out_layout.addWidget(QLabel("输出文件:"))
+        out_layout.setSpacing(16)
+        out_layout.addWidget(form_label("输出文件:"))
         self.txt_output = QLineEdit()
         self.btn_browse_out = QPushButton("浏览...")
+        set_role(self.btn_browse_out, "secondary")
         out_layout.addWidget(self.txt_output, 1)
         out_layout.addWidget(self.btn_browse_out)
         o_layout.addLayout(out_layout)
@@ -121,30 +129,34 @@ class MergeTab(BaseTaskTab):
 
         # 开始按钮 + 取消按钮
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
         self.btn_merge = QPushButton("开始合并")
         self.btn_merge.setObjectName("primary")
-        self.btn_merge.setMinimumHeight(44)
+        self.btn_merge.setMinimumHeight(40)
+        self.btn_merge.setCursor(Qt.PointingHandCursor)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setObjectName("cancel")
-        self.btn_cancel.setMinimumHeight(44)
+        self.btn_cancel.setMinimumHeight(40)
         self.btn_cancel.setVisible(False)
         btn_row.addWidget(self.btn_merge, 1)
         btn_row.addWidget(self.btn_cancel)
         layout.addLayout(btn_row)
 
-        # 进度
+        # 进度：放在开始按钮和日志之间，空闲时也占位
         self.progress = QProgressBar()
-        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("%p%")
         layout.addWidget(self.progress)
 
-        # 日志
+        # 日志占满窗口剩下的高度；窗口不够时整页滚动
         self.log = QPlainTextEdit()
         self.log.setMaximumBlockCount(2000)
-        self.log.setMaximumHeight(140)
+        self.log.setMinimumHeight(120)
+        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
-        layout.addWidget(self.log)
+        layout.addWidget(self.log, 1)
 
         # 信号
         self.btn_add.clicked.connect(self._add_files)
@@ -160,8 +172,10 @@ class MergeTab(BaseTaskTab):
         self.file_list.reordered.connect(self._update_indices)
 
         # 内容装入滚动区域后，再统一输入控件高度（content 需已是 self 的子控件）
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        hug_cards(content)
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
         _fix_input_heights(self)
 
     def _get_ff(self):
@@ -184,11 +198,7 @@ class MergeTab(BaseTaskTab):
         for f in files:
             if f not in [self.file_list.item(i).data(Qt.UserRole)
                          for i in range(self.file_list.count())]:
-                size = os.path.getsize(f)
-                size_str = FFmpegWrapper.format_size(size)
-                item = QListWidgetItem(f"{os.path.basename(f)}  ({size_str})")
-                item.setData(Qt.UserRole, f)
-                self.file_list.addItem(item)
+                self.file_list.addItem(make_media_item(f))
         self._auto_sort()
         self._check_compatibility()
         if not self.txt_output.text():
@@ -211,10 +221,13 @@ class MergeTab(BaseTaskTab):
     def _update_indices(self):
         for i in range(self.file_list.count()):
             item = self.file_list.item(i)
-            text = item.text()
-            if ". " in text:
-                text = text.split(". ", 1)[1]
-            item.setText(f"{i+1}. {text}")
+            path = item.data(Qt.UserRole) or ""
+            base = os.path.basename(path) if path else item.text()
+            item.setText(f"{i + 1}. {base}")
+
+    def refresh_theme_chrome(self):
+        self.file_list.refresh_empty_icon()
+        self.file_list.viewport().update()
 
     def _remove_selected(self):
         for item in reversed(self.file_list.selectedItems()):
@@ -246,12 +259,9 @@ class MergeTab(BaseTaskTab):
         sorted_paths = FileSorter.sort_files(paths)
         self.file_list.clear()
         for f in sorted_paths:
-            size = os.path.getsize(f)
-            size_str = FFmpegWrapper.format_size(size)
-            item = QListWidgetItem(f"{os.path.basename(f)}  ({size_str})")
-            item.setData(Qt.UserRole, f)
-            self.file_list.addItem(item)
+            self.file_list.addItem(make_media_item(f))
         self._update_indices()
+        schedule_durations(self.file_list, self.config)
 
     def _check_compatibility(self):
         paths = [self.file_list.item(i).data(Qt.UserRole)

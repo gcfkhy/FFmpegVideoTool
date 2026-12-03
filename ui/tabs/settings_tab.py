@@ -3,13 +3,13 @@ import os
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGridLayout, QPushButton, QLabel, QComboBox,
-    QSpinBox, QCheckBox, QGroupBox, QScrollArea,
+    QSpinBox, QCheckBox, QGroupBox, QScrollArea, QSizePolicy,
 )
 from PySide6.QtCore import Qt, Signal
 
 from ffmpeg_core import NvencProbeWorker, speed_index, speed_key_at
 from ui.theme import msg_info
-from ui.widgets import _fill_speed_combo, _fix_input_heights
+from ui.widgets import _fill_speed_combo, _fix_input_heights, form_label, hug_cards
 
 # ==================== 设置页签 ====================
 class SettingsTab(QWidget):
@@ -33,15 +33,15 @@ class SettingsTab(QWidget):
         content = QWidget()
         content.setObjectName("pageContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
 
         appear = QGroupBox("外观")
         a_layout = QGridLayout(appear)
         a_layout.setContentsMargins(0, 0, 0, 0)
-        a_layout.setHorizontalSpacing(12)
-        a_layout.setVerticalSpacing(12)
-        a_layout.addWidget(QLabel("界面主题:"), 0, 0)
+        a_layout.setHorizontalSpacing(16)
+        a_layout.setVerticalSpacing(8)
+        a_layout.addWidget(form_label("界面主题:"), 0, 0)
         self.cmb_theme = QComboBox()
         self.cmb_theme.addItems(["浅色", "深色"])
         a_layout.addWidget(self.cmb_theme, 0, 1)
@@ -52,19 +52,19 @@ class SettingsTab(QWidget):
         defaults_group = QGroupBox("默认设置")
         d_layout = QGridLayout(defaults_group)
         d_layout.setContentsMargins(0, 0, 0, 0)
-        d_layout.setHorizontalSpacing(12)
-        d_layout.setVerticalSpacing(12)
-        d_layout.addWidget(QLabel("默认视频编码:"), 0, 0)
+        d_layout.setHorizontalSpacing(16)
+        d_layout.setVerticalSpacing(8)
+        d_layout.addWidget(form_label("默认视频编码:"), 0, 0)
         self.cmb_codec = QComboBox()
         self.cmb_codec.addItems(["HEVC NVENC", "H.264 NVENC", "HEVC 软解", "H.264 软解"])
         d_layout.addWidget(self.cmb_codec, 0, 1)
-        d_layout.addWidget(QLabel("默认音频码率:"), 1, 0)
+        d_layout.addWidget(form_label("默认音频码率:"), 1, 0)
         self.spn_audio = QSpinBox()
         self.spn_audio.setRange(32, 512)
         self.spn_audio.setValue(128)
         self.spn_audio.setSuffix(" kbps")
         d_layout.addWidget(self.spn_audio, 1, 1)
-        d_layout.addWidget(QLabel("默认编码速度:"), 2, 0)
+        d_layout.addWidget(form_label("默认编码速度:"), 2, 0)
         self.cmb_speed = QComboBox()
         _fill_speed_combo(self.cmb_speed, self.config)
         d_layout.addWidget(self.cmb_speed, 2, 1)
@@ -95,7 +95,8 @@ class SettingsTab(QWidget):
         # 保存
         self.btn_save = QPushButton("保存设置")
         self.btn_save.setObjectName("primary")
-        self.btn_save.setMinimumHeight(44)
+        self.btn_save.setMinimumHeight(40)
+        self.btn_save.setCursor(Qt.PointingHandCursor)
         layout.addWidget(self.btn_save)
         layout.addStretch()
 
@@ -104,8 +105,10 @@ class SettingsTab(QWidget):
         self.cmb_theme.currentIndexChanged.connect(self._on_theme_combo)
 
         # 内容装入滚动区域后，再统一输入控件高度
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        hug_cards(content)
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
         _fix_input_heights(self)
 
     def _check_nvenc(self):

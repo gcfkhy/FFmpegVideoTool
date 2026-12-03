@@ -145,6 +145,9 @@ class MainWindow(QMainWindow):
         self.nav.refresh_icons(icons)
         self.nav.set_theme_label(name)
         self.settings_tab.sync_theme(name)
+        self.pdf_tab.refresh_icons(icons)
+        self.merge_tab.refresh_theme_chrome()
+        self.watermark_tab.refresh_theme_chrome()
         if persist:
             self.config.set("theme", name)
 
@@ -163,7 +166,7 @@ def main():
         logger.debug("当前 Qt 不支持高精度缩放取整策略", exc_info=True)
 
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    theme.install_base_style(app)
     app.setWindowIcon(_window_icon())
     config = Config()
     debug_log.set_enabled(bool(config.get("merge_debug_log", True)))

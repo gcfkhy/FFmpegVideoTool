@@ -48,7 +48,7 @@ def test_compress_arm_reset_and_cancel(tmp_path, monkeypatch):
 
     tab._arm_running_ui()
     assert not tab.btn_compress.isEnabled()
-    assert tab.btn_compress.text() == "处理中..."
+    assert tab.btn_compress.text() == "处理中…"
     assert tab.btn_cancel.isVisible()
     assert tab.btn_cancel.isEnabled()
     assert tab.btn_cancel.text() == "取消"
@@ -105,7 +105,7 @@ def test_merge_buttons_and_keeps_own_finished_copy(tmp_path, monkeypatch):
     tab.show()
     assert tab.btn_merge.text() == "开始合并"
     tab._arm_running_ui()
-    assert tab.btn_merge.text() == "处理中..."
+    assert tab.btn_merge.text() == "处理中…"
     assert tab.btn_cancel.isVisible()
     tab._on_finished(True, "完成")
     assert tab.btn_merge.isEnabled()

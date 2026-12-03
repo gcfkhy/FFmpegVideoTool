@@ -5,7 +5,7 @@ import shutil
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QProgressBar,
-    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea,
+    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QSizePolicy,
 )
 from PySide6.QtCore import Qt
 
@@ -16,7 +16,10 @@ from ffmpeg_core import (
 )
 from ui.tabs.base_task_tab import BaseTaskTab
 from ui.theme import msg_info, msg_warn
-from ui.widgets import DropLineEdit, _fill_speed_combo, _fix_input_heights
+from ui.widgets import (
+    DropLineEdit, _fill_speed_combo, _fix_input_heights,
+    form_label, set_role, hug_cards,
+)
 
 # ==================== 压缩页签 ====================
 class CompressTab(BaseTaskTab):
@@ -48,25 +51,27 @@ class CompressTab(BaseTaskTab):
         content = QWidget()
         content.setObjectName("pageContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
 
         # 文件选择
         file_group = QGroupBox("文件")
         file_layout = QGridLayout(file_group)
         file_layout.setContentsMargins(0, 0, 0, 0)
-        file_layout.setHorizontalSpacing(12)
-        file_layout.setVerticalSpacing(12)
-        file_layout.addWidget(QLabel("源文件:"), 0, 0)
+        file_layout.setHorizontalSpacing(16)
+        file_layout.setVerticalSpacing(8)
+        file_layout.addWidget(form_label("源文件:"), 0, 0)
         self.txt_input = DropLineEdit()
         self.txt_input.setPlaceholderText("可拖拽文件到此处")
         self.btn_browse_in = QPushButton("浏览...")
+        set_role(self.btn_browse_in, "secondary")
         file_layout.addWidget(self.txt_input, 0, 1)
         file_layout.addWidget(self.btn_browse_in, 0, 2)
-        file_layout.addWidget(QLabel("输出文件:"), 1, 0)
+        file_layout.addWidget(form_label("输出文件:"), 1, 0)
         self.txt_output = QLineEdit()
         self.txt_output.setPlaceholderText("留空则默认与源文件同目录")
         self.btn_browse_out = QPushButton("浏览...")
+        set_role(self.btn_browse_out, "secondary")
         file_layout.addWidget(self.txt_output, 1, 1)
         file_layout.addWidget(self.btn_browse_out, 1, 2)
         file_layout.setColumnStretch(1, 1)
@@ -76,48 +81,48 @@ class CompressTab(BaseTaskTab):
         settings_group = QGroupBox("压缩设置")
         s_layout = QGridLayout(settings_group)
         s_layout.setContentsMargins(0, 0, 0, 0)
-        s_layout.setHorizontalSpacing(12)
-        s_layout.setVerticalSpacing(12)
-        s_layout.addWidget(QLabel("输出格式:"), 0, 0)
+        s_layout.setHorizontalSpacing(16)
+        s_layout.setVerticalSpacing(8)
+        s_layout.addWidget(form_label("输出格式:"), 0, 0)
         self.cmb_format = QComboBox()
         self.cmb_format.addItems(["同源格式", "MP4", "MKV", "AVI", "TS"])
         s_layout.addWidget(self.cmb_format, 0, 1)
-        s_layout.addWidget(QLabel("视频编码:"), 1, 0)
+        s_layout.addWidget(form_label("视频编码:"), 1, 0)
         self.cmb_codec = QComboBox()
         self.cmb_codec.addItems(["HEVC (H.265) NVENC", "H.264 NVENC",
                                   "HEVC (H.265) 软解", "H.264 软解"])
         s_layout.addWidget(self.cmb_codec, 1, 1)
-        s_layout.addWidget(QLabel("编码速度:"), 2, 0)
+        s_layout.addWidget(form_label("编码速度:"), 2, 0)
         self.cmb_speed = QComboBox()
         _fill_speed_combo(self.cmb_speed, self.config)
         s_layout.addWidget(self.cmb_speed, 2, 1)
-        s_layout.addWidget(QLabel("目标大小:"), 3, 0)
+        s_layout.addWidget(form_label("目标大小:"), 3, 0)
         size_row = QHBoxLayout()
         size_row.setSpacing(8)
         self.cmb_size = QComboBox()
         self.cmb_size.addItems(["500 MB", "1 GB", "2 GB", "自定义"])
         self.cmb_size.setCurrentText("1 GB")
+        self.cmb_size.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.lbl_custom = QLabel("自定义:")
+        self.lbl_custom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.txt_custom = QSpinBox()
         self.txt_custom.setRange(10, 99999)
         self.txt_custom.setValue(1024)
         self.txt_custom.setSuffix(" MB")
+        self.txt_custom.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.lbl_custom.setVisible(False)
         self.txt_custom.setVisible(False)
-        size_row.addWidget(self.cmb_size)
+        size_row.addWidget(self.cmb_size, 1)
         size_row.addWidget(self.lbl_custom)
-        size_row.addWidget(self.txt_custom)
-        size_row.addStretch()
+        size_row.addWidget(self.txt_custom, 1)
         s_layout.addLayout(size_row, 3, 1)
-        s_layout.addWidget(QLabel("音频码率:"), 4, 0)
-        audio_row = QHBoxLayout()
+        s_layout.addWidget(form_label("音频码率:"), 4, 0)
         self.spn_audio = QSpinBox()
         self.spn_audio.setRange(32, 512)
         self.spn_audio.setValue(128)
         self.spn_audio.setSuffix(" kbps")
-        audio_row.addWidget(self.spn_audio)
-        audio_row.addStretch()
-        s_layout.addLayout(audio_row, 4, 1)
+        self.spn_audio.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        s_layout.addWidget(self.spn_audio, 4, 1)
         s_layout.setColumnStretch(1, 1)
         layout.addWidget(settings_group)
 
@@ -125,37 +130,42 @@ class CompressTab(BaseTaskTab):
         info_group = QGroupBox("文件信息")
         info_layout = QVBoxLayout(info_group)
         info_layout.setContentsMargins(0, 0, 0, 0)
-        self.lbl_info = QLabel("请选择源文件")
+        self.lbl_info = QLabel("尚未选择文件。选择或拖入视频后，这里会显示分辨率、时长、大小和编码。")
         self.lbl_info.setObjectName("info")
+        self.lbl_info.setWordWrap(True)
         info_layout.addWidget(self.lbl_info)
         layout.addWidget(info_group)
 
         # 开始按钮 + 取消按钮
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
         self.btn_compress = QPushButton("开始压缩")
         self.btn_compress.setObjectName("primary")
-        self.btn_compress.setMinimumHeight(44)
+        self.btn_compress.setMinimumHeight(40)
+        self.btn_compress.setCursor(Qt.PointingHandCursor)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setObjectName("cancel")
-        self.btn_cancel.setMinimumHeight(44)
+        self.btn_cancel.setMinimumHeight(40)
         self.btn_cancel.setVisible(False)
         btn_row.addWidget(self.btn_compress, 1)
         btn_row.addWidget(self.btn_cancel)
         layout.addLayout(btn_row)
 
-        # 进度
+        # 进度：放在开始按钮和日志之间，空闲时也占位
         self.progress = QProgressBar()
-        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("%p%")
         layout.addWidget(self.progress)
 
-        # 日志
+        # 日志占满窗口剩下的高度；窗口不够时整页滚动
         self.log = QPlainTextEdit()
         self.log.setMaximumBlockCount(2000)
-        self.log.setMaximumHeight(140)
+        self.log.setMinimumHeight(120)
+        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志会显示在这里")
-        layout.addWidget(self.log)
+        layout.addWidget(self.log, 1)
 
         # 信号
         self.btn_browse_in.clicked.connect(self._browse_input)
@@ -166,11 +176,13 @@ class CompressTab(BaseTaskTab):
         self.txt_input.textChanged.connect(self._on_input_changed)
         self.txt_input.file_dropped.connect(self._on_file_dropped)
         self.cmb_format.currentTextChanged.connect(self._update_output_ext)
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        hug_cards(content)
         _fix_input_heights(content)
 
         # 内容装入滚动区域，窗口不够高时可滚动，不再挤压重叠
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
 
     def _on_size_changed(self, text):
         is_custom = text == "自定义"
@@ -214,10 +226,12 @@ class CompressTab(BaseTaskTab):
                 f"大小: {FFmpegWrapper.format_size(size)}  |  编码: {codec}"
             )
             self.lbl_info.setObjectName("info")
+            self.lbl_info.setProperty("tone", "")
         else:
             self.file_info = None
             self.lbl_info.setText("无法读取文件信息")
             self.lbl_info.setObjectName("warning")
+            self.lbl_info.setProperty("tone", "")
         self.style().unpolish(self.lbl_info)
         self.style().polish(self.lbl_info)
 
