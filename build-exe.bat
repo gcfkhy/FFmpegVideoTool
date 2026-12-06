@@ -1,8 +1,8 @@
 @echo off
 cd /d "%~dp0"
 echo ========================================
-echo   MediaKit 锟斤拷锟斤拷 exe
-echo   每锟斤拷锟斤拷锟斤拷锟斤拷锟饺斤拷压锟斤拷锟津开斤拷锟斤拷
+echo   MediaKit 单个 exe
+echo   每次启动会先解压，打开较慢
 echo ========================================
 echo.
 echo [1/4] Checking dependencies...

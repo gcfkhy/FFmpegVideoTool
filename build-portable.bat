@@ -1,8 +1,8 @@
 @echo off
 cd /d "%~dp0"
 echo ========================================
-echo   MediaKit 锟斤拷携锟斤拷
-echo   目录直锟斤拷锟斤拷锟叫ｏ拷锟斤拷锟斤拷锟较匡拷
+echo   MediaKit 便携版
+echo   目录直接运行，启动较快
 echo ========================================
 echo.
 echo [1/4] Checking dependencies...
@@ -43,6 +43,6 @@ echo.
 echo ========================================
 echo   Build complete!
 echo   Output: dist\MediaKit\MediaKit.exe
-echo   锟诫保锟斤拷锟斤拷锟斤拷 dist\MediaKit 锟侥硷拷锟斤拷
+echo   请保留整个 dist\MediaKit 文件夹
 echo ========================================
 pause
