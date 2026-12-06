@@ -7,7 +7,10 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal
 
-from ffmpeg_core import NvencProbeWorker, speed_index, speed_key_at
+from ffmpeg_core import (
+    CODEC_LABELS, NvencProbeWorker, codec_family_at, codec_family_index,
+    speed_index, speed_key_at,
+)
 from ui.theme import msg_info
 from ui.widgets import _fill_speed_combo, _fix_input_heights, form_label, hug_cards
 
@@ -56,7 +59,7 @@ class SettingsTab(QWidget):
         d_layout.setVerticalSpacing(8)
         d_layout.addWidget(form_label("默认视频编码:"), 0, 0)
         self.cmb_codec = QComboBox()
-        self.cmb_codec.addItems(["HEVC NVENC", "H.264 NVENC", "HEVC 软解", "H.264 软解"])
+        self.cmb_codec.addItems(list(CODEC_LABELS))
         d_layout.addWidget(self.cmb_codec, 0, 1)
         d_layout.addWidget(form_label("默认音频码率:"), 1, 0)
         self.spn_audio = QSpinBox()
@@ -71,8 +74,13 @@ class SettingsTab(QWidget):
         speed_hint = QLabel("最快 p1 / 较快 p3 / 均衡 p4 / 画质 p6，数字越小越快")
         speed_hint.setObjectName("info")
         d_layout.addWidget(speed_hint, 3, 0, 1, 2)
-        self.chk_nvenc = QCheckBox("默认使用 NVENC 硬件加速")
+        self.chk_nvenc = QCheckBox("使用 NVENC 硬件编码")
         d_layout.addWidget(self.chk_nvenc, 4, 0, 1, 2)
+        nvenc_hint = QLabel("合并、压缩、水印都按这里决定用显卡还是软件编码；"
+                            "显卡不可用时自动改用软件编码")
+        nvenc_hint.setObjectName("info")
+        nvenc_hint.setWordWrap(True)
+        d_layout.addWidget(nvenc_hint, 5, 0, 1, 2)
         d_layout.setColumnStretch(1, 1)
         layout.addWidget(defaults_group)
 
@@ -130,9 +138,8 @@ class SettingsTab(QWidget):
         self.style().polish(self.lbl_nvenc)
 
     def _load_settings(self):
-        codec = self.config.get("default_codec", "hevc_nvenc")
-        codec_map = {"hevc_nvenc": 0, "h264_nvenc": 1, "hevc": 2, "h264": 3}
-        self.cmb_codec.setCurrentIndex(codec_map.get(codec, 0))
+        self.cmb_codec.setCurrentIndex(
+            codec_family_index(self.config.get("default_codec", "hevc")))
         self.spn_audio.setValue(self.config.get("default_audio_bitrate", 128))
         self.cmb_speed.setCurrentIndex(
             speed_index(self.config.get("encode_speed", "balanced")))
@@ -149,8 +156,7 @@ class SettingsTab(QWidget):
         self.theme_changed.emit("light" if idx == 0 else "dark")
 
     def _save(self):
-        codec_map = {0: "hevc_nvenc", 1: "h264_nvenc", 2: "hevc", 3: "h264"}
-        self.config.set("default_codec", codec_map.get(self.cmb_codec.currentIndex(), "hevc_nvenc"))
+        self.config.set("default_codec", codec_family_at(self.cmb_codec.currentIndex()))
         self.config.set("default_audio_bitrate", self.spn_audio.value())
         self.config.set("use_nvenc", self.chk_nvenc.isChecked())
         self.config.set("encode_speed", speed_key_at(self.cmb_speed.currentIndex()))

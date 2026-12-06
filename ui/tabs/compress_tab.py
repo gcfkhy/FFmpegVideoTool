@@ -12,8 +12,9 @@ from PySide6.QtCore import Qt
 
 import debug_log
 from ffmpeg_core import (
-    FFmpegWrapper, FFmpegWorker, NVENC_FALLBACK_NOTE, SPEED_LABELS,
-    effective_use_nvenc, speed_index, speed_key_at,
+    CODEC_LABELS, FFmpegWrapper, FFmpegWorker, NVENC_FALLBACK_NOTE, SPEED_LABELS,
+    codec_family_at, codec_family_index, effective_use_nvenc, encoder_label,
+    resolve_encoder, speed_index, speed_key_at,
 )
 from ui.tabs.base_task_tab import BaseTaskTab
 from ui.theme import msg_info, msg_question, msg_warn
@@ -90,8 +91,10 @@ class CompressTab(BaseTaskTab):
         s_layout.addWidget(self.cmb_format, 0, 1)
         s_layout.addWidget(form_label("视频编码:"), 1, 0)
         self.cmb_codec = QComboBox()
-        self.cmb_codec.addItems(["HEVC (H.265) NVENC", "H.264 NVENC",
-                                  "HEVC (H.265) 软解", "H.264 软解"])
+        self.cmb_codec.addItems(list(CODEC_LABELS))
+        self.cmb_codec.setCurrentIndex(
+            codec_family_index(self.config.get("default_codec", "hevc")))
+        self.cmb_codec.setToolTip("用显卡还是软件编码，按设置页的「使用 NVENC 硬件编码」")
         s_layout.addWidget(self.cmb_codec, 1, 1)
         s_layout.addWidget(form_label("编码速度:"), 2, 0)
         self.cmb_speed = QComboBox()
@@ -280,12 +283,15 @@ class CompressTab(BaseTaskTab):
         return 1024
 
     def _get_codec_info(self):
-        idx = self.cmb_codec.currentIndex()
-        return [("hevc_nvenc", True), ("h264_nvenc", True),
-                ("hevc", False), ("h264", False)][idx]
+        """(编码格式, 是否请求 NVENC)。硬件开关统一看设置页。"""
+        return (codec_family_at(self.cmb_codec.currentIndex()),
+                bool(self.config.get("use_nvenc", True)))
 
     def sync_speed(self, speed):
         self.cmb_speed.setCurrentIndex(speed_index(speed))
+
+    def sync_codec(self, codec):
+        self.cmb_codec.setCurrentIndex(codec_family_index(codec))
 
     def _start_compress(self):
         input_path = self.txt_input.text().strip()
@@ -354,10 +360,6 @@ class CompressTab(BaseTaskTab):
         nvenc_note = ""
         if use_nvenc and not effective_use_nvenc(ff, True):
             use_nvenc = False
-            if "264" in (codec or ""):
-                codec = "h264"
-            else:
-                codec = "hevc"
             nvenc_note = NVENC_FALLBACK_NOTE
         cmd, info = ff.build_compress_command(
             input_path, output, target_mb,
@@ -383,6 +385,7 @@ class CompressTab(BaseTaskTab):
         else:
             audio_note = f"音频 {info.get('audio_bitrate', audio_bitrate)} kbps"
         lines = [
+            f"编码器: {encoder_label(resolve_encoder(codec, use_nvenc))}",
             f"目标大小: {target_mb} MB",
             f"预计视频码率: {info['video_bitrate']} kbps",
             f"预计总码率: {info['total_bitrate']} kbps",

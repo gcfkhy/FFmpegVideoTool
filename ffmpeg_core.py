@@ -77,6 +77,42 @@ def speed_key_at(index):
     return "balanced"
 
 
+# 界面只选编码格式；用硬件还是软件编码只看设置页的「使用 NVENC」
+CODEC_FAMILIES = ("hevc", "h264")
+CODEC_LABELS = ("HEVC (H.265)", "H.264")
+
+
+def codec_family(codec):
+    """把旧配置里的 hevc_nvenc / h264 / libx265 等统一成 hevc 或 h264。"""
+    name = (codec or "hevc").lower()
+    if any(key in name for key in ("hevc", "h265", "265")):
+        return "hevc"
+    if any(key in name for key in ("h264", "264", "avc")):
+        return "h264"
+    return "hevc"
+
+
+def codec_family_index(codec):
+    return CODEC_FAMILIES.index(codec_family(codec))
+
+
+def codec_family_at(index):
+    if 0 <= index < len(CODEC_FAMILIES):
+        return CODEC_FAMILIES[index]
+    return "hevc"
+
+
+def encoder_label(encoder):
+    """日志里显示实际用的编码器。"""
+    names = {
+        "hevc_nvenc": "HEVC NVENC 硬件编码",
+        "h264_nvenc": "H.264 NVENC 硬件编码",
+        "libx265": "HEVC 软件编码",
+        "libx264": "H.264 软件编码",
+    }
+    return names.get(encoder, encoder)
+
+
 def resolve_encoder(codec, use_nvenc):
     """把界面上的 codec 名称解析成 ffmpeg 编码器名。"""
     name = (codec or "hevc_nvenc").lower()
@@ -120,7 +156,7 @@ _HIGH_BIT_PIX_TOKENS = (
     "p010", "p012", "p016", "p210", "p212", "p216", "p410", "p412", "p416",
     "y210", "y212", "10le", "10be", "12le", "12be", "14le", "14be", "16le", "16be",
 )
-# h264_nvenc 只能编 8 bit，高位深的源先转成这个格式
+# 输出 H.264 时高位深的源先转成这个格式（h264_nvenc 只能编 8 bit）
 H264_NVENC_PIX_FMT = "yuv420p"
 
 
@@ -136,6 +172,15 @@ def is_high_bit_depth(pix_fmt):
 def nvenc_needs_8bit(encoder, pix_fmt):
     """h264_nvenc 遇到 10 bit 等高位深输入会直接报 10 bit encode not supported。"""
     return encoder == "h264_nvenc" and is_high_bit_depth(pix_fmt)
+
+
+def h264_output_needs_8bit(encoder, pix_fmt):
+    """输出 H.264 时统一转成 8 bit。
+
+    h264_nvenc 编不了 10 bit；libx264 虽然能编，但 10 bit H.264（High 10）
+    很多播放器、手机和电视放不了。
+    """
+    return encoder in ("h264_nvenc", "libx264") and is_high_bit_depth(pix_fmt)
 
 
 def video_encode_args(codec, use_nvenc, speed="balanced", bitrate_k=None):
@@ -339,6 +384,41 @@ def command_for_popen(cmd):
     if base.startswith("ffmpeg") and "-nostdin" not in run_cmd:
         run_cmd.insert(1, "-nostdin")
     return run_cmd
+
+
+def is_progress_line(line):
+    """ffmpeg 的进度行，只用来推进度条，不进界面日志。"""
+    return ("frame=" in line) or ("time=" in line and "speed=" in line)
+
+
+def parse_progress_time(line):
+    """从进度行取出已处理的秒数，取不到返回 None。"""
+    m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line or "")
+    if not m:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+class LogCollapser:
+    """连续相同的日志行折叠成一条重复计数，避免刷屏。"""
+
+    def __init__(self, emit):
+        self._emit = emit
+        self._last = None
+        self._repeat = 0
+
+    def push(self, text):
+        if self._last is not None and text == self._last:
+            self._repeat += 1
+            return
+        self.flush()
+        self._emit(text)
+        self._last = text
+
+    def flush(self):
+        if self._repeat > 0:
+            self._emit(f"（上一行重复 {self._repeat} 次）")
+            self._repeat = 0
 
 
 def profile_key(info):
@@ -639,7 +719,7 @@ class FFmpegWrapper:
             cmd.extend(["-map", "[a]"])
         cmd.extend(video_encode_args(codec, use_nvenc, speed))
         encoder = resolve_encoder(codec, use_nvenc)
-        if any(nvenc_needs_8bit(encoder, info["video"].get("pix_fmt")) for _, info in infos):
+        if any(h264_output_needs_8bit(encoder, info["video"].get("pix_fmt")) for _, info in infos):
             cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
         cmd.extend(hevc_mp4_tag_args(encoder, output))
         if has_audio:
@@ -727,8 +807,8 @@ class FFmpegWrapper:
             target_size_mb, duration, audio_info, audio_bitrate, video_info, use_nvenc,
         )
         vcodec = (video_info or {}).get("codec")
-        # 10 bit 源配 h264_nvenc：帧回到系统内存转成 8 bit，再交给编码器
-        to_8bit = nvenc_needs_8bit(
+        # 10 bit 源输出 H.264：转成 8 bit。NVENC 时帧先回到系统内存再转换
+        to_8bit = h264_output_needs_8bit(
             resolve_encoder(codec, use_nvenc), (video_info or {}).get("pix_fmt"))
         cmd = [self.ffmpeg, "-y"]
         prefix = hwaccel_prefix(use_nvenc, keep_on_gpu=not to_8bit, vcodec=vcodec)
@@ -979,25 +1059,7 @@ class FFmpegWorker(QThread):
         if self.debug_ffmpeg:
             debug_log.write("--- 执行命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         last_progress = ""
-        last_ui = None
-        ui_repeat = 0
-
-        def emit_ui(text):
-            nonlocal last_ui, ui_repeat
-            if last_ui is not None and text == last_ui:
-                ui_repeat += 1
-                return
-            if ui_repeat > 0:
-                self.log.emit(f"（上一行重复 {ui_repeat} 次）")
-                ui_repeat = 0
-            self.log.emit(text)
-            last_ui = text
-
-        def flush_ui():
-            nonlocal ui_repeat
-            if ui_repeat > 0:
-                self.log.emit(f"（上一行重复 {ui_repeat} 次）")
-                ui_repeat = 0
+        ui_log = LogCollapser(self.log.emit)
 
         process = subprocess.Popen(
             run_cmd,
@@ -1019,25 +1081,24 @@ class FFmpegWorker(QThread):
                 if not line:
                     continue
                 # 进度行只推动进度条。诊断日志仍只保留最后一条。
-                is_progress = ("frame=" in line) or ("time=" in line and "speed=" in line)
+                is_progress = is_progress_line(line)
                 if not is_progress:
-                    emit_ui(line)
+                    ui_log.push(line)
                 if self.debug_ffmpeg:
                     if line.startswith("frame=") or ("time=" in line and "speed=" in line):
                         last_progress = line
                     else:
                         debug_log.write("  ffmpeg> " + line)
                 if "time=" in line:
-                    m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-                    if m and duration > 0 and total_weight > 0:
-                        t = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    t = parse_progress_time(line)
+                    if t is not None and duration > 0 and total_weight > 0:
                         frac = min(t / duration, 1.0)
                         pct = min(int((done_weight + frac * weight) / total_weight * 100), 99)
                         self.progress.emit(pct)
             process.wait()
         finally:
             self._process = None
-            flush_ui()
+            ui_log.flush()
             if self.debug_ffmpeg:
                 debug_log.flush()
         if self.debug_ffmpeg:

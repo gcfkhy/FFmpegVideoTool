@@ -83,7 +83,7 @@ class Config:
 
     def _defaults(self):
         return {
-            "default_codec": "hevc_nvenc",
+            "default_codec": "hevc",
             "default_audio_bitrate": 128,
             "use_nvenc": True,
             "encode_speed": "balanced",

@@ -278,7 +278,7 @@ class WatermarkTab(QWidget):
                 alpha=self.spn_alpha.value() / 100,
                 frequency_factor=self.spn_freq.value(),
                 video_bitrate_k=self.spn_bitrate.value(),
-                codec=self.config.get("default_codec", "hevc_nvenc"),
+                codec=self.config.get("default_codec", "hevc"),
                 use_nvenc=use_nvenc,
                 speed=speed,
             )

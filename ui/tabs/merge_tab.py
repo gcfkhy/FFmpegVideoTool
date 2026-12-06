@@ -237,8 +237,15 @@ class MergeTab(BaseTaskTab):
 
     def _clear_all(self):
         self.file_list.clear()
+        self._invalidate_compat_check()
         self.lbl_status.setText("")
         self.txt_output.clear()
+
+    def _invalidate_compat_check(self):
+        """让还在跑的编码检查作废，晚到的结果不会再写到状态栏。"""
+        self._compat_seq += 1
+        if self.status_bar is not None:
+            self.status_bar.showMessage("就绪")
 
     def _move_item(self, direction):
         row = self.file_list.currentRow()
@@ -266,7 +273,7 @@ class MergeTab(BaseTaskTab):
     def _check_compatibility(self):
         paths = [self.file_list.item(i).data(Qt.UserRole)
                  for i in range(self.file_list.count())]
-        self._compat_seq += 1
+        self._invalidate_compat_check()
         seq = self._compat_seq
         if len(paths) < 2:
             self.lbl_status.setText("")
@@ -278,7 +285,8 @@ class MergeTab(BaseTaskTab):
             self.style().unpolish(self.lbl_status)
             self.style().polish(self.lbl_status)
             return
-        self.status_bar.showMessage("正在检查编码…")
+        if self.status_bar is not None:
+            self.status_bar.showMessage("正在检查编码…")
         worker = CompatCheckWorker(ff, paths, seq)
         worker.result_ready.connect(self._on_compat_checked)
         self._compat_workers.append(worker)
@@ -289,7 +297,8 @@ class MergeTab(BaseTaskTab):
     def _on_compat_checked(self, seq, ok, msg, _infos):
         if seq != self._compat_seq:
             return
-        self.status_bar.showMessage("就绪")
+        if self.status_bar is not None:
+            self.status_bar.showMessage("就绪")
         if ok:
             self.lbl_status.setText(f"✓ {msg}")
             self.lbl_status.setObjectName("success")
@@ -464,7 +473,7 @@ class MergeTab(BaseTaskTab):
         self._nvenc_note = NVENC_FALLBACK_NOTE if requested_nvenc and not use_nvenc else ""
         plan = ff.build_merge_plan(
             paths, output, infos, re_encode=re_encode,
-            codec=self.config.get("default_codec", "hevc_nvenc"),
+            codec=self.config.get("default_codec", "hevc"),
             use_nvenc=use_nvenc,
             audio_bitrate=self.config.get("default_audio_bitrate", 128),
             speed=speed_key_at(self.cmb_speed.currentIndex()),
@@ -495,7 +504,7 @@ class MergeTab(BaseTaskTab):
             debug_log.write(f"输出文件: {output}")
             debug_log.write(
                 f"配置: use_nvenc={self.config.get('use_nvenc', True)} "
-                f"default_codec={self.config.get('default_codec', 'hevc_nvenc')} "
+                f"default_codec={self.config.get('default_codec', 'hevc')} "
                 f"audio_bitrate={self.config.get('default_audio_bitrate', 128)} "
                 f"speed={speed_key_at(self.cmb_speed.currentIndex())}")
             debug_log.write(f"兼容性检查: ok={ok}  消息={msg}")

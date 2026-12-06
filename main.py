@@ -134,6 +134,7 @@ class MainWindow(QMainWindow):
         speed = self.config.get("encode_speed", "balanced")
         for tab in (self.merge_tab, self.compress_tab, self.watermark_tab):
             tab.sync_speed(speed)
+        self.compress_tab.sync_codec(self.config.get("default_codec", "hevc"))
 
     def _toggle_theme(self):
         self.set_theme("light" if self._theme == "dark" else "dark")

@@ -14,7 +14,8 @@ from PySide6.QtWidgets import QApplication
 _APP = QApplication.instance() or QApplication([])
 
 from ffmpeg_core import (  # noqa: E402
-    FFmpegWrapper, is_high_bit_depth, nvenc_needs_8bit, profile_key,
+    FFmpegWrapper, h264_output_needs_8bit, is_high_bit_depth, nvenc_needs_8bit,
+    profile_key,
 )
 from pdf_tools import word_to_pdf  # noqa: E402
 from video_watermark import build_command  # noqa: E402
@@ -35,6 +36,11 @@ def test_high_bit_depth_detection():
     assert not nvenc_needs_8bit("hevc_nvenc", "yuv420p10le")
     assert not nvenc_needs_8bit("libx264", "yuv420p10le")
     assert not nvenc_needs_8bit("h264_nvenc", "yuv420p")
+    assert h264_output_needs_8bit("h264_nvenc", "yuv420p10le")
+    assert h264_output_needs_8bit("libx264", "yuv420p10le")
+    assert not h264_output_needs_8bit("libx265", "yuv420p10le")
+    assert not h264_output_needs_8bit("hevc_nvenc", "yuv420p10le")
+    assert not h264_output_needs_8bit("libx264", "yuv420p")
 
 
 # ---------- 压缩 ----------
@@ -55,6 +61,20 @@ def test_compress_10bit_h264_nvenc_converts_to_8bit():
     assert _flag(cmd, "-pix_fmt") == "yuv420p"
     assert "-hwaccel" in cmd
     assert "-hwaccel_output_format" not in cmd
+
+
+def test_compress_10bit_software_h264_outputs_8bit():
+    # libx264 能编 10 bit，但 High 10 很多播放器放不了
+    cmd = _compress("h264", False, "yuv420p10le")
+    assert _flag(cmd, "-c:v") == "libx264"
+    assert _flag(cmd, "-pix_fmt") == "yuv420p"
+    assert "-hwaccel" not in cmd
+
+
+def test_compress_10bit_software_hevc_keeps_10bit():
+    cmd = _compress("hevc", False, "yuv420p10le")
+    assert _flag(cmd, "-c:v") == "libx265"
+    assert "-pix_fmt" not in cmd
 
 
 def test_compress_10bit_hevc_nvenc_unchanged():
@@ -150,6 +170,23 @@ def test_watermark_10bit_h264_nvenc_converts_to_8bit():
     cmd = _watermark("out.mp4", codec="h264_nvenc", pix="yuv420p10le")
     assert _flag(cmd, "-pix_fmt") == "yuv420p"
     assert "-pix_fmt" not in _watermark("out.mp4", codec="hevc_nvenc", pix="yuv420p10le")
+    soft = _watermark("out.mp4", codec="h264", use_nvenc=False, pix="yuv420p10le")
+    assert _flag(soft, "-c:v") == "libx264"
+    assert _flag(soft, "-pix_fmt") == "yuv420p"
+
+
+def test_merge_concat_filter_10bit_software_h264_sets_pix_fmt():
+    ff = FFmpegWrapper("ffmpeg", "ffprobe")
+    infos = [
+        ("a.mp4", _info(vcodec="hevc", w=1920, h=1080, pix="yuv420p10le")),
+        ("b.mp4", _info(vcodec="h264", w=1280, h=720, pix="yuv420p")),
+    ]
+    plan = ff.build_merge_plan(
+        [p for p, _ in infos], "out.mp4", infos, re_encode=True,
+        codec="h264", use_nvenc=False)
+    cmd = plan["steps"][0]["cmd"]
+    assert _flag(cmd, "-c:v") == "libx264"
+    assert _flag(cmd, "-pix_fmt") == "yuv420p"
 
 
 # ---------- Word 转 PDF ----------

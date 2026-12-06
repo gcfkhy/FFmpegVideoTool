@@ -10,7 +10,6 @@ VideoZIP.py 三个重复实现，保留共同行为并优化：
 - 编码器复用主程序设置（NVENC 硬件加速 / 软编）
 """
 import os
-import re
 import json
 import random
 import tempfile
@@ -24,11 +23,15 @@ from app_log import logger
 from ffmpeg_core import (
     H264_NVENC_PIX_FMT,
     NO_WINDOW,
+    LogCollapser,
     audio_encode_args,
+    command_for_popen,
     escape_filter_path,
     hevc_mp4_tag_args,
     hwaccel_prefix,
-    nvenc_needs_8bit,
+    is_progress_line,
+    h264_output_needs_8bit,
+    parse_progress_time,
     resolve_encoder,
     video_encode_args,
 )
@@ -289,7 +292,7 @@ def build_command(ffmpeg, input_path, output_path, font, probe,
     cmd.extend(video_encode_args(
         codec, use_nvenc, speed, bitrate_k=video_bitrate_k))
     encoder = resolve_encoder(codec, use_nvenc)
-    if nvenc_needs_8bit(encoder, probe.get("pix_fmt")):
+    if h264_output_needs_8bit(encoder, probe.get("pix_fmt")):
         cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
     # 与合并、压缩一致：HEVC 写进 mp4/mov 用 hvc1，否则不少播放器只有声音
     cmd.extend(hevc_mp4_tag_args(encoder, output_path))
@@ -334,24 +337,30 @@ class VideoWatermarkWorker(QThread):
         self.log.emit(f"({idx + 1}/{total}) {input_path}")
         self.log.emit("命令: " + " ".join(
             f'"{c}"' if " " in c else c for c in cmd))
+        # 与 FFmpegWorker 一致：插入 -nostdin，stdin/stdout 不接管道
         process = subprocess.Popen(
-            cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+            command_for_popen(cmd),
+            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
             creationflags=NO_WINDOW,
         )
         self._process = process
+        ui_log = LogCollapser(self.log.emit)
         try:
             for line in process.stderr:
                 if self._cancelled:
                     break
                 line = line.strip()
-                if line:
-                    self.log.emit(line)
+                if not line:
+                    continue
+                # 进度行只推动进度条，连续相同的行折叠
+                if not is_progress_line(line):
+                    ui_log.push(line)
                 if "time=" in line and duration > 0:
-                    m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
-                    if m:
-                        t = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
-                             + float(m.group(3)))
+                    t = parse_progress_time(line)
+                    if t is not None:
                         file_pct = min(int(t / duration * 100), 100)
                         self.file_progress.emit(file_pct)
                         overall = (idx + file_pct / 100) / total
@@ -359,6 +368,7 @@ class VideoWatermarkWorker(QThread):
             process.wait()
         finally:
             self._process = None
+            ui_log.flush()
             self._cleanup_temps(extra_temps)
         if self._cancelled:
             self._cleanup_temp(temp_path, input_path)
