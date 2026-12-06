@@ -22,10 +22,14 @@ from PySide6.QtCore import QThread, Signal
 from app_log import logger
 
 from ffmpeg_core import (
+    H264_NVENC_PIX_FMT,
     NO_WINDOW,
     audio_encode_args,
     escape_filter_path,
+    hevc_mp4_tag_args,
     hwaccel_prefix,
+    nvenc_needs_8bit,
+    resolve_encoder,
     video_encode_args,
 )
 
@@ -62,7 +66,7 @@ def probe_video(ffprobe, path):
     cmd = [
         ffprobe, "-v", "error",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,r_frame_rate,"
+        "stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
         "sample_rate,channels:format=duration:format_tags=comment",
         "-of", "json", path,
     ]
@@ -100,9 +104,10 @@ def probe_video(ffprobe, path):
             duration = 0.0
         tags = info.get("format", {}).get("tags") or {}
         comment = tags.get("comment", "")
+        pix_fmt = v_stream.get("pix_fmt") or ""
         return {
             "width": width, "height": height,
-            "codec": codec_name,
+            "codec": codec_name, "pix_fmt": pix_fmt,
             "fps": fps, "duration": duration, "comment": comment.strip(),
             "audio": {
                 "codec": a_stream.get("codec_name", "") if a_stream else "",
@@ -283,6 +288,11 @@ def build_command(ffmpeg, input_path, output_path, font, probe,
         cmd.extend(["-vf", ",".join(filters)])
     cmd.extend(video_encode_args(
         codec, use_nvenc, speed, bitrate_k=video_bitrate_k))
+    encoder = resolve_encoder(codec, use_nvenc)
+    if nvenc_needs_8bit(encoder, probe.get("pix_fmt")):
+        cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
+    # 与合并、压缩一致：HEVC 写进 mp4/mov 用 hvc1，否则不少播放器只有声音
+    cmd.extend(hevc_mp4_tag_args(encoder, output_path))
     cmd.extend(audio_encode_args(probe.get("audio"), audio_bitrate_k))
     cmd.append(output_path)
     return cmd, probe["duration"], [ass_path]

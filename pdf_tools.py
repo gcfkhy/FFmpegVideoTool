@@ -129,7 +129,7 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
     """
     _ensure_pywin32()
     try:
-        import pythoncom  # noqa: F401
+        import pythoncom
         import win32com.client
     except ImportError as e:
         raise RuntimeError(f"pywin32 组件加载失败: {e}")
@@ -138,6 +138,9 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
     if total == 0:
         return 0
 
+    # 每次转换都在新的后台线程里跑。pythoncom 只在首次导入的线程里自动初始化 COM，
+    # 不手动初始化的话，第二次转换（或先转过 PPT）会报「尚未调用 CoInitialize」
+    pythoncom.CoInitialize()
     word = None
     try:
         try:
@@ -200,6 +203,11 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
                 word.Quit()
             except Exception:
                 logger.debug("退出 Word 失败", exc_info=True)
+            word = None
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            logger.debug("释放 COM 失败", exc_info=True)
 
 
 def _is_office_lock(path):

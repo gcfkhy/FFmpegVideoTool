@@ -116,6 +116,28 @@ def hwaccel_prefix(use_nvenc, keep_on_gpu=False, vcodec=None):
     return args
 
 
+_HIGH_BIT_PIX_TOKENS = (
+    "p010", "p012", "p016", "p210", "p212", "p216", "p410", "p412", "p416",
+    "y210", "y212", "10le", "10be", "12le", "12be", "14le", "14be", "16le", "16be",
+)
+# h264_nvenc 只能编 8 bit，高位深的源先转成这个格式
+H264_NVENC_PIX_FMT = "yuv420p"
+
+
+def is_high_bit_depth(pix_fmt):
+    """像素格式是否超过 8 bit，例如 yuv420p10le、p010le。"""
+    name = (pix_fmt or "")
+    if not isinstance(name, str):
+        name = str(name)
+    name = name.lower()
+    return any(token in name for token in _HIGH_BIT_PIX_TOKENS)
+
+
+def nvenc_needs_8bit(encoder, pix_fmt):
+    """h264_nvenc 遇到 10 bit 等高位深输入会直接报 10 bit encode not supported。"""
+    return encoder == "h264_nvenc" and is_high_bit_depth(pix_fmt)
+
+
 def video_encode_args(codec, use_nvenc, speed="balanced", bitrate_k=None):
     encoder = resolve_encoder(codec, use_nvenc)
     speed = normalize_speed(speed)
@@ -551,12 +573,15 @@ class FFmpegWrapper:
             int(v.get("width") or 0) == maj_w
             and int(v.get("height") or 0) == maj_h
         )
+        # 多数派是 10 bit H.264 时 h264_nvenc 编不出来，这一段改用 libx264
+        step_nvenc = use_nvenc and not nvenc_needs_8bit(
+            resolve_encoder(maj_codec, use_nvenc), maj_pix)
         # cuda 帧不能再套 -pix_fmt；像素格式不同时必须回到系统内存
-        keep_on_gpu = use_nvenc and need_v and same_size and file_pix == maj_pix
+        keep_on_gpu = step_nvenc and need_v and same_size and file_pix == maj_pix
         cmd = [self.ffmpeg, "-y"]
         if need_v:
             cmd.extend(hwaccel_prefix(
-                use_nvenc, keep_on_gpu=keep_on_gpu, vcodec=v.get("codec")))
+                step_nvenc, keep_on_gpu=keep_on_gpu, vcodec=v.get("codec")))
         cmd.extend(["-i", input_path])
         if need_v and (int(v.get("width") or 0) != maj_w or int(v.get("height") or 0) != maj_h):
             cmd.extend([
@@ -565,7 +590,7 @@ class FFmpegWrapper:
                 f"pad={maj_w}:{maj_h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
             ])
         if need_v:
-            cmd.extend(video_encode_args(maj_codec, use_nvenc, speed))
+            cmd.extend(video_encode_args(maj_codec, step_nvenc, speed))
             if file_pix != maj_pix and maj_pix:
                 cmd.extend(["-pix_fmt", maj_pix])
         else:
@@ -613,7 +638,10 @@ class FFmpegWrapper:
         if has_audio:
             cmd.extend(["-map", "[a]"])
         cmd.extend(video_encode_args(codec, use_nvenc, speed))
-        cmd.extend(hevc_mp4_tag_args(resolve_encoder(codec, use_nvenc), output))
+        encoder = resolve_encoder(codec, use_nvenc)
+        if any(nvenc_needs_8bit(encoder, info["video"].get("pix_fmt")) for _, info in infos):
+            cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
+        cmd.extend(hevc_mp4_tag_args(encoder, output))
         if has_audio:
             cmd.extend(["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"])
         cmd.extend(["-movflags", "+faststart", output])
@@ -699,8 +727,11 @@ class FFmpegWrapper:
             target_size_mb, duration, audio_info, audio_bitrate, video_info, use_nvenc,
         )
         vcodec = (video_info or {}).get("codec")
+        # 10 bit 源配 h264_nvenc：帧回到系统内存转成 8 bit，再交给编码器
+        to_8bit = nvenc_needs_8bit(
+            resolve_encoder(codec, use_nvenc), (video_info or {}).get("pix_fmt"))
         cmd = [self.ffmpeg, "-y"]
-        prefix = hwaccel_prefix(use_nvenc, keep_on_gpu=True, vcodec=vcodec)
+        prefix = hwaccel_prefix(use_nvenc, keep_on_gpu=not to_8bit, vcodec=vcodec)
         cmd.extend(prefix)
         # 编码端一堵住，默认的 CUDA 帧池会耗尽，整条流水线停在某个百分比。
         if prefix:
@@ -712,6 +743,8 @@ class FFmpegWrapper:
             "-maxrate", f"{plan['maxrate_k']}k",
             "-bufsize", f"{plan['bufsize_k']}k",
         ])
+        if to_8bit:
+            cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
         cmd.extend(hevc_mp4_tag_args(codec, output))
         audio_codec = ((audio_info or {}).get("codec") or "").lower()
         cmd.extend(audio_encode_args(
