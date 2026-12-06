@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QProgressBar,
     QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QSizePolicy,
+    QMessageBox,
 )
 from PySide6.QtCore import Qt
 
@@ -15,7 +16,7 @@ from ffmpeg_core import (
     effective_use_nvenc, speed_index, speed_key_at,
 )
 from ui.tabs.base_task_tab import BaseTaskTab
-from ui.theme import msg_info, msg_warn
+from ui.theme import msg_info, msg_question, msg_warn
 from ui.widgets import (
     DropLineEdit, _fill_speed_combo, _fix_input_heights,
     form_label, set_role, hug_cards,
@@ -221,9 +222,16 @@ class CompressTab(BaseTaskTab):
             dur = FFmpegWrapper.format_duration(info["duration"])
             res = f"{info['video']['width']}x{info['video']['height']}"
             codec = info["video"]["codec"]
+            fps = (info.get("video") or {}).get("avg_fps") or 0
+            if fps and abs(fps - round(fps)) < 0.05:
+                fps_txt = f"  |  帧率: {int(round(fps))} fps"
+            elif fps:
+                fps_txt = f"  |  帧率: {fps:.2f} fps"
+            else:
+                fps_txt = ""
             self.lbl_info.setText(
                 f"分辨率: {res}  |  时长: {dur}  |  "
-                f"大小: {FFmpegWrapper.format_size(size)}  |  编码: {codec}"
+                f"大小: {FFmpegWrapper.format_size(size)}  |  编码: {codec}{fps_txt}"
             )
             self.lbl_info.setObjectName("info")
             self.lbl_info.setProperty("tone", "")
@@ -361,17 +369,28 @@ class CompressTab(BaseTaskTab):
             speed=speed_key_at(self.cmb_speed.currentIndex()),
         )
 
+        if info.get("needs_confirm"):
+            question = (info.get("note") or "按当前目标大小继续压缩。") + "\n\n仍要开始压缩吗？"
+            if msg_question(self, "目标大小放不下", question) != QMessageBox.Yes:
+                return
+
         self.log.clear()
         if nvenc_note:
             self.log.appendPlainText(nvenc_note)
             debug_log.write(nvenc_note)
-        audio_note = "音频 copy" if info.get("audio_copy") else f"音频 {audio_bitrate} kbps"
-        self.log.appendPlainText(
-            f"目标大小: {target_mb} MB\n"
-            f"预计视频码率: {info['video_bitrate']} kbps\n"
-            f"预计总码率: {info['total_bitrate']} kbps\n"
-            f"{audio_note}  |  速度: {SPEED_LABELS[self.cmb_speed.currentIndex()]}"
-        )
+        if info.get("audio_copy"):
+            audio_note = "音频 copy"
+        else:
+            audio_note = f"音频 {info.get('audio_bitrate', audio_bitrate)} kbps"
+        lines = [
+            f"目标大小: {target_mb} MB",
+            f"预计视频码率: {info['video_bitrate']} kbps",
+            f"预计总码率: {info['total_bitrate']} kbps",
+            f"{audio_note}  |  速度: {SPEED_LABELS[self.cmb_speed.currentIndex()]}",
+        ]
+        if info.get("note"):
+            lines.append(info["note"])
+        self.log.appendPlainText("\n".join(lines))
         self._run_worker(cmd, self.file_info["duration"])
 
     def _run_worker(self, cmd, duration):

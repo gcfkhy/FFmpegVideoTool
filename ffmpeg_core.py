@@ -141,6 +141,147 @@ def audio_encode_args(audio_info=None, audio_bitrate=128, force_reencode=False):
     return ["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"]
 
 
+def parse_rate(text):
+    """把 ffprobe 的分数帧率转成浮点。无效或离谱的值返回 0。"""
+    if text is None or text == "":
+        return 0.0
+    if isinstance(text, (int, float)):
+        value = float(text)
+        return value if 0 < value <= 1000 else 0.0
+    raw = str(text).strip()
+    if not raw or raw == "0/0":
+        return 0.0
+    try:
+        if "/" in raw:
+            num, den = raw.split("/", 1)
+            den_v = float(den)
+            if den_v == 0:
+                return 0.0
+            value = float(num) / den_v
+        else:
+            value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0 or value > 1000:
+        return 0.0
+    return value
+
+
+# 平均码率可以很低，但 NVENC 的 VBV 比一帧还小时会一直堵在编码器里。
+NVENC_MIN_BUFSIZE_K = 2000
+MIN_VIDEO_BPS = 32_000
+MIN_AUDIO_BPS = 24_000
+_TARGET_SIZE_SLACK = 0.97
+
+
+def plan_compress_budget(target_size_mb, duration, audio_info=None, audio_bitrate=128,
+                         video_info=None, use_nvenc=True):
+    """按目标体积分配音视频码率。
+
+    平均帧率远低于容器标称帧率时，ffmpeg 会按标称帧率补帧。
+    100 kbps 再配上只有两倍码率的 VBV，一帧都装不下，NVENC 进度会停住。
+    音频原样复制放不进目标时改为重编码，避免视频被抬到 100 kbps 后和音频叠在一起。
+    """
+    duration = float(duration or 0)
+    target_size_mb = float(target_size_mb or 0)
+    target_bytes = int(target_size_mb * 1024 * 1024)
+    total_bps = int(target_bytes * 8 / duration * _TARGET_SIZE_SLACK) if duration > 0 else 0
+
+    info = audio_info or {}
+    codec = (info.get("codec") or "").lower()
+    probed = int(info.get("bit_rate") or 0)
+    requested = max(int(audio_bitrate or 0), 0) * 1000
+    video = video_info or {}
+    if "avg_fps" in video and video.get("avg_fps") not in (None, ""):
+        avg_fps = parse_rate(video.get("avg_fps"))
+    else:
+        avg_fps = parse_rate(video.get("avg_frame_rate"))
+    nominal_fps = parse_rate(video.get("fps"))
+    sparse = avg_fps > 0 and nominal_fps >= 10 and nominal_fps > avg_fps * 1.8
+
+    audio_copy = False
+    fits_target = True
+    if not codec:
+        audio_bps = 0
+        video_bps = max(total_bps, MIN_VIDEO_BPS)
+        fits_target = video_bps <= max(total_bps, 1)
+    else:
+        source_bps = probed if probed > 0 else requested
+        if codec == "aac" and source_bps + MIN_VIDEO_BPS <= total_bps:
+            audio_copy = True
+            audio_bps = source_bps
+            video_bps = max(total_bps - audio_bps, MIN_VIDEO_BPS)
+        else:
+            ceiling = source_bps if source_bps > 0 else requested
+            if requested > 0 and ceiling > 0:
+                ceiling = min(ceiling, requested)
+            elif requested > 0:
+                ceiling = requested
+            room = total_bps - MIN_VIDEO_BPS
+            floor_audio = min(ceiling, MIN_AUDIO_BPS) if ceiling > 0 else 0
+            if room > 0 and ceiling > 0 and room >= floor_audio:
+                audio_bps = min(ceiling, room)
+                video_bps = total_bps - audio_bps
+            else:
+                audio_bps = min(ceiling, MIN_AUDIO_BPS) if ceiling > 0 else MIN_AUDIO_BPS
+                video_bps = MIN_VIDEO_BPS
+                fits_target = False
+
+    video_k = max(int(video_bps) // 1000, 1)
+    audio_k = int(audio_bps) // 1000 if audio_bps else 0
+    if codec and not audio_copy and audio_k < 1:
+        audio_k = 1
+    video_cmd = video_k * 1000
+    audio_cmd = audio_k * 1000
+    planned = video_cmd + (audio_cmd if codec else 0)
+    if planned > int(total_bps * 1.08) + 2000:
+        fits_target = False
+
+    maxrate_k = max(int(video_k * 1.2), video_k)
+    bufsize_k = video_k * 2
+    if use_nvenc:
+        bufsize_k = max(bufsize_k, NVENC_MIN_BUFSIZE_K)
+
+    source_bps = probed if probed > 0 else requested
+    source_k = int(source_bps / 1000) if codec and source_bps else 0
+    reduced_audio = (
+        bool(codec) and codec == "aac" and not audio_copy
+        and source_k > 0 and audio_k < source_k * 0.9
+    )
+
+    note_parts = []
+    if reduced_audio and duration > 0:
+        src_bytes = int(source_bps * duration / 8)
+        note_parts.append(
+            f"原音频约 {source_k} kbps，全程约 {FFmpegWrapper.format_size(src_bytes)}，"
+            f"放不进目标 {target_size_mb:g} MB，改为音频 {audio_k} kbps、视频 {video_k} kbps"
+        )
+        note_parts.append("若要保留原音频，把目标改到大于音频体积后再压")
+    if not fits_target and duration > 0:
+        est = int(planned * duration / 8)
+        note_parts.append(
+            f"目标小于能稳定编码的大小，预计约 {FFmpegWrapper.format_size(est)}。"
+            f"仍会压缩，但不会把码率压到让编码器卡住"
+        )
+    if sparse:
+        note_parts.append(
+            f"源画面平均 {avg_fps:.2f} fps，容器标称 {nominal_fps:.0f} fps。"
+            f"按原始时间戳编码，避免补成 {nominal_fps:.0f} fps 后卡住"
+        )
+    note = ("。".join(note_parts) + "。") if note_parts else ""
+    return {
+        "video_bitrate": video_k,
+        "audio_bitrate": audio_k,
+        "total_bitrate": video_k + audio_k,
+        "audio_copy": audio_copy,
+        "maxrate_k": maxrate_k,
+        "bufsize_k": bufsize_k,
+        "note": note,
+        "needs_confirm": bool(reduced_audio or not fits_target),
+        "fits_target": fits_target,
+    }
+
+
 def hevc_mp4_tag_args(vcodec, output):
     """HEVC 写入 mp4/mov/m4v 时强制 hvc1 标签。
 
@@ -277,7 +418,7 @@ class FFmpegWrapper:
             "-show_entries",
             "format=duration,bit_rate:"
             "stream=codec_name,codec_type,profile,level,pix_fmt,"
-            "width,height,r_frame_rate,sample_rate,channels,bit_rate",
+            "width,height,r_frame_rate,avg_frame_rate,sample_rate,channels,bit_rate",
             "-of", "json", filepath,
         ]
         try:
@@ -325,6 +466,7 @@ class FFmpegWrapper:
                 "width": width,
                 "height": height,
                 "fps": v_stream.get("r_frame_rate", "") if v_stream else "",
+                "avg_fps": parse_rate(v_stream.get("avg_frame_rate")) if v_stream else 0.0,
                 "pix_fmt": v_stream.get("pix_fmt", "") if v_stream else "",
             },
             "audio": {
@@ -553,38 +695,39 @@ class FFmpegWrapper:
                                 codec="hevc_nvenc", use_nvenc=True, audio_bitrate=128,
                                 output_format="mp4", audio_info=None, speed="balanced",
                                 video_info=None):
-        target_bytes = target_size_mb * 1024 * 1024
-        audio_args = audio_encode_args(audio_info, audio_bitrate)
-        copying_audio = audio_args == ["-c:a", "copy"]
-        if copying_audio and audio_info and int(audio_info.get("bit_rate") or 0) > 0:
-            audio_bps = int(audio_info["bit_rate"])
-        else:
-            audio_bps = audio_bitrate * 1024
-        if not audio_args:
-            audio_bps = 0
-        total_bitrate = int(target_bytes * 8 / duration * 0.97)
-        video_bitrate = max(total_bitrate - audio_bps, 100000)
-        video_bitrate_k = video_bitrate // 1000
-        maxrate_k = int(video_bitrate_k * 1.2)
-        bufsize_k = video_bitrate_k * 2
-
+        plan = plan_compress_budget(
+            target_size_mb, duration, audio_info, audio_bitrate, video_info, use_nvenc,
+        )
         vcodec = (video_info or {}).get("codec")
         cmd = [self.ffmpeg, "-y"]
-        cmd.extend(hwaccel_prefix(use_nvenc, keep_on_gpu=True, vcodec=vcodec))
-        cmd.extend(["-i", input_path])
+        prefix = hwaccel_prefix(use_nvenc, keep_on_gpu=True, vcodec=vcodec)
+        cmd.extend(prefix)
+        # 编码端一堵住，默认的 CUDA 帧池会耗尽，整条流水线停在某个百分比。
+        if prefix:
+            cmd.extend(["-extra_hw_frames", "16"])
+        cmd.extend(["-i", input_path, "-fps_mode", "passthrough"])
         cmd.extend(video_encode_args(codec, use_nvenc, speed))
         cmd.extend([
-            "-b:v", f"{video_bitrate_k}k",
-            "-maxrate", f"{maxrate_k}k",
-            "-bufsize", f"{bufsize_k}k",
+            "-b:v", f"{plan['video_bitrate']}k",
+            "-maxrate", f"{plan['maxrate_k']}k",
+            "-bufsize", f"{plan['bufsize_k']}k",
         ])
-        cmd.extend(audio_args)
+        cmd.extend(hevc_mp4_tag_args(codec, output))
+        audio_codec = ((audio_info or {}).get("codec") or "").lower()
+        cmd.extend(audio_encode_args(
+            audio_info,
+            plan["audio_bitrate"] or audio_bitrate,
+            force_reencode=bool(audio_codec) and not plan["audio_copy"],
+        ))
         cmd.extend(["-movflags", "+faststart", output])
         return cmd, {
-            "video_bitrate": video_bitrate_k,
-            "total_bitrate": total_bitrate // 1000,
+            "video_bitrate": plan["video_bitrate"],
+            "audio_bitrate": plan["audio_bitrate"],
+            "total_bitrate": plan["total_bitrate"],
             "estimated_size_mb": target_size_mb,
-            "audio_copy": copying_audio,
+            "audio_copy": plan["audio_copy"],
+            "note": plan["note"],
+            "needs_confirm": plan["needs_confirm"],
         }
 
     def has_nvenc_encoder(self):

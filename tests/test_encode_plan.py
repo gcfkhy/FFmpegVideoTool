@@ -121,8 +121,85 @@ def test_compress_command():
     assert cmd[:5] == ["ffmpeg", "-y", "-hwaccel", "cuda", "-hwaccel_output_format"]
     assert "p3" in cmd
     assert info["audio_copy"] is True
+    assert info["needs_confirm"] is False
     assert "-c:a" in cmd and "copy" in cmd
+    assert cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+    assert cmd[cmd.index("-tag:v") + 1] == "hvc1"
+    assert int(cmd[cmd.index("-bufsize") + 1].rstrip("k")) > 2000
     assert resolve_encoder("hevc", False) in video_encode_args("hevc", False, "quality")
+
+
+def _flag(cmd, name):
+    return cmd[cmd.index(name) + 1]
+
+
+def test_compress_long_low_fps_does_not_stall_nvenc():
+    """39 小时、1.95 fps、音频 113 kbps、目标 1 GB。
+
+    旧命令会复制音频并按 25 fps 把视频压到 100 kbps、bufsize 200k，NVENC 卡死。
+    """
+    ff = FFmpegWrapper("ffmpeg", "ffprobe")
+    duration = 39 * 3600 + 37 * 60 + 11.18
+    video = {
+        "codec": "h264", "width": 720, "height": 1280,
+        "fps": "25/1", "avg_fps": 1.95,
+    }
+    audio = {"codec": "aac", "bit_rate": 113000}
+    cmd, info = ff.build_compress_command(
+        "in.mp4", "out.mp4", 1024, duration,
+        codec="hevc_nvenc", use_nvenc=True, speed="balanced",
+        audio_bitrate=128, audio_info=audio, video_info=video,
+    )
+    assert info["audio_copy"] is False
+    assert info["needs_confirm"] is True
+    assert info["video_bitrate"] < 80
+    assert info["audio_bitrate"] < 80
+    assert info["total_bitrate"] < 100
+    assert _flag(cmd, "-c:a") == "aac"
+    assert _flag(cmd, "-b:v") != "100k"
+    assert _flag(cmd, "-fps_mode") == "passthrough"
+    assert int(_flag(cmd, "-bufsize").rstrip("k")) >= 2000
+    assert _flag(cmd, "-extra_hw_frames") == "16"
+    assert _flag(cmd, "-tag:v") == "hvc1"
+    assert "1.95" in info["note"]
+    assert "113" in info["note"]
+    assert "copy" not in cmd
+
+    soft, soft_info = ff.build_compress_command(
+        "in.mp4", "out.mp4", 1024, duration,
+        codec="hevc", use_nvenc=False, speed="balanced",
+        audio_bitrate=128, audio_info=audio, video_info=video,
+    )
+    assert soft_info["audio_copy"] is False
+    assert "-hwaccel" not in soft
+    assert _flag(soft, "-fps_mode") == "passthrough"
+    assert int(_flag(soft, "-bufsize").rstrip("k")) < 500
+
+
+def test_compress_low_fps_keeps_audio_when_it_fits():
+    ff = FFmpegWrapper("ffmpeg", "ffprobe")
+    cmd, info = ff.build_compress_command(
+        "in.mp4", "out.mp4", 200, 600,
+        codec="hevc_nvenc", use_nvenc=True,
+        audio_info={"codec": "aac", "bit_rate": 128000},
+        video_info={"codec": "h264", "fps": "25/1", "avg_fps": 1.95},
+    )
+    assert info["audio_copy"] is True
+    assert info["needs_confirm"] is False
+    assert _flag(cmd, "-fps_mode") == "passthrough"
+    assert "1.95" in info["note"]
+
+
+def test_parse_probe_avg_fps():
+    info = FFmpegWrapper.parse_probe(_probe([
+        {
+            "codec_type": "video", "codec_name": "h264",
+            "width": 720, "height": 1280,
+            "r_frame_rate": "25/1", "avg_frame_rate": "39/20",
+        },
+    ], duration="142631"))
+    assert abs(info["video"]["avg_fps"] - 1.95) < 0.01
+    assert info["video"]["fps"] == "25/1"
 
 
 def test_ass_watermark():
