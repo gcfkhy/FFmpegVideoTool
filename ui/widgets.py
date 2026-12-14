@@ -2,19 +2,24 @@
 import os
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPushButton, QComboBox, QSpinBox, QDoubleSpinBox,
-    QAbstractItemView, QButtonGroup, QSizePolicy, QStyledItemDelegate,
-    QStyle, QGroupBox,
+    QWidget, QVBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QComboBox,
+    QSpinBox, QDoubleSpinBox, QAbstractItemView, QButtonGroup, QSizePolicy,
+    QStyledItemDelegate, QStyle, QGroupBox,
 )
 from PySide6.QtCore import Qt, Signal, QSize, QRect, QThread
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
+from PySide6.QtGui import QPainter, QColor
 
 from ffmpeg_core import SPEED_LABELS, speed_index
-from ui.theme import APP_NAME, APP_TAGLINE, UI_ICONS, THEMES, UI_THEME
+import subprocess
+from PySide6.QtWidgets import QFrame
+from PySide6.QtGui import QFont, QPainterPath, QImage
+from PySide6.QtCore import QPoint, QRectF
+from ffmpeg_core import parse_rate
+from ui import theme
+from ui.controls import label, button, layout, row, rule, Segments
 
 FORM_LABEL_WIDTH = 104
-ROW_HEIGHT = 40
+ROW_HEIGHT = 36
 
 
 def _fill_speed_combo(cmb, config):
@@ -100,150 +105,149 @@ def make_media_item(path):
     item.setData(Qt.UserRole, path)
     item.setData(Qt.UserRole + 1, "—")
     try:
-        item.setData(Qt.UserRole + 2, FFmpegWrapper.format_size(os.path.getsize(path)))
+        size = os.path.getsize(path)
+        item.setData(Qt.UserRole + 7, size)
+        item.setData(Qt.UserRole + 2, FFmpegWrapper.format_size(size))
     except OSError:
         item.setData(Qt.UserRole + 2, "—")
     item.setToolTip(path)
-    item.setSizeHint(QSize(10, ROW_HEIGHT))
+    item.setSizeHint(QSize(10, 72))
     return item
 
 
 class _DurationWorker(QThread):
-    """只读 ffprobe，用来补列表上的时长，不参与转码。"""
+    """后台串行探测，最多预取一屏附近的小图，避免占满内存。"""
+    found = Signal(str, object, QImage)
 
-    found = Signal(str, str)
-
-    def __init__(self, ffmpeg, ffprobe, paths):
+    def __init__(self, ffmpeg, ffprobe, paths, limit=16):
         super().__init__()
-        self._ffmpeg = ffmpeg
-        self._ffprobe = ffprobe
-        self._paths = list(paths)
+        self.ffmpeg, self.ffprobe = ffmpeg, ffprobe
+        self.paths, self.limit = paths, limit
 
     def run(self):
         from ffmpeg_core import FFmpegWrapper
-
-        wrapper = FFmpegWrapper(self._ffmpeg or "", self._ffprobe or "")
-        for path in self._paths:
-            text = "—"
+        wrapper = FFmpegWrapper(self.ffmpeg, self.ffprobe)
+        for i, path in enumerate(self.paths):
+            if self.isInterruptionRequested():
+                return
+            info, img = None, QImage()
             try:
                 info = wrapper.parse_probe(wrapper.probe(path))
-            except Exception:
-                info = None
-            if info and info.get("duration"):
-                text = FFmpegWrapper.format_duration(info["duration"])
-            self.found.emit(path, text)
+                if (i < self.limit and info and info["video"]["present"]
+                        and not self.isInterruptionRequested()):
+                    img = thumbnail(self.ffmpeg, path)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            self.found.emit(path, info, img)
+
+
+def thumbnail(ffmpeg, path):
+    from ffmpeg_core import NO_WINDOW
+    proc = subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-threads", "2",
+                           "-i", path, "-an", "-frames:v", "1", "-vf",
+                           "scale=480:270:force_original_aspect_ratio=decrease", "-c:v",
+                           "mjpeg", "-f", "image2pipe", "-"], timeout=8, capture_output=True,
+                          creationflags=NO_WINDOW)
+    return QImage.fromData(proc.stdout) if not proc.returncode else QImage()
 
 
 def schedule_durations(list_widget, config):
     paths = []
-    for row in range(list_widget.count()):
-        item = list_widget.item(row)
-        path = item.data(Qt.UserRole)
-        if not path or item.data(Qt.UserRole + 3):
-            continue
-        paths.append(path)
-    if not paths:
+    if not os.path.isfile(config.get("ffprobe_path", "") or ""):
         return
-    ffprobe = (config.get("ffprobe_path", "") if config else "") or ""
-    ffmpeg = (config.get("ffmpeg_path", "") if config else "") or ""
-    if not ffprobe or not os.path.exists(ffprobe):
-        return
-    for row in range(list_widget.count()):
-        item = list_widget.item(row)
-        if item.data(Qt.UserRole) in paths:
+    for i in range(list_widget.count()):
+        item = list_widget.item(i)
+        if not item.data(Qt.UserRole + 3):
             item.setData(Qt.UserRole + 3, True)
-    worker = _DurationWorker(ffmpeg, ffprobe, paths)
-    holder = getattr(list_widget, "_detail_workers", None)
-    if holder is None:
-        holder = []
-        list_widget._detail_workers = holder
+            paths.append(item.data(Qt.UserRole))
+    if paths:
+        list_widget._pending.extend(paths)
+        list_widget.next_batch(config)
 
-    def _apply(path, text, listing=list_widget):
-        try:
-            for row in range(listing.count()):
-                item = listing.item(row)
-                if item and item.data(Qt.UserRole) == path:
-                    item.setData(Qt.UserRole + 1, text)
-        except RuntimeError:
-            return
 
-    def _done(finished=worker):
-        if finished in holder:
-            holder.remove(finished)
-
-    worker.found.connect(_apply)
-    worker.finished.connect(_done)
-    holder.append(worker)
-    worker.start()
+def meta_text(info):
+    video = info["video"]
+    codec = {"h264": "H.264", "hevc": "HEVC"}.get(video["codec"], video["codec"].upper())
+    fps = video.get("avg_fps") or parse_rate(video.get("fps", ""))
+    return f"{codec}   ·   {video['width']} × {video['height']}" + (
+        f"   ·   {fps:.3g} fps" if fps else "")
 
 
 class FileRowDelegate(QStyledItemDelegate):
-    """文件名靠左省略，时长和大小固定在右侧，避免被长文件名挤掉。"""
-
-    def sizeHint(self, option, index):
-        hint = super().sizeHint(option, index)
-        hint.setHeight(ROW_HEIGHT)
-        return hint
-
-    def paint(self, painter, option, index):
-        import ui.theme as theme_mod
-        theme = theme_mod.THEMES.get(theme_mod.UI_THEME, theme_mod.THEMES["light"])
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        if selected:
-            background = theme["SELECT_BG"]
-            name_color = theme["SELECT_TEXT"]
-            meta_color = theme["SELECT_TEXT"]
-        elif hover:
-            background = theme["HOVER_ITEM"]
-            name_color = theme["TEXT"]
-            meta_color = theme["TEXT_MUTED"]
+    def paint(self, p, option, index):
+        p.save()
+        c = theme.colors()
+        r = option.rect
+        p.setRenderHint(QPainter.Antialiasing)
+        selected = option.state & QStyle.State_Selected
+        if selected or option.state & QStyle.State_MouseOver:
+            p.fillRect(r, QColor(c["SELECT" if selected else "HOVER"]))
+        if index.row():
+            p.setPen(QColor(c["BORDER"]))
+            p.drawLine(r.left()+46, r.top(), r.right()-14, r.top())
+        y = r.center().y()
+        theme.icon("dots", "MUTED").paint(p, 13, y-8, 16, 16)
+        tile = QRect(43, y-23, 74, 46)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(tile), 8, 8)
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(tile, QColor(c["SOFT"]))
+        img = index.data(Qt.UserRole + 5)
+        if isinstance(img, QImage) and not img.isNull():
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            size = img.size().scaled(tile.size(), Qt.KeepAspectRatio)
+            target = QRect(QPoint(), size)
+            target.moveCenter(tile.center())
+            p.drawImage(target, img)
         else:
-            background = None
-            name_color = theme["TEXT"]
-            meta_color = theme["TEXT_MUTED"]
-
-        painter.save()
-        painter.setClipRect(option.rect)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = option.rect.adjusted(4, 2, -4, -2)
-        if background:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(background))
-            painter.drawRoundedRect(rect, 8, 8)
-        if selected:
-            painter.setBrush(QColor(theme["ACCENT"]))
-            bar = QRect(rect.left() + 2, rect.top() + 8, 3, max(8, rect.height() - 16))
-            painter.drawRoundedRect(bar, 1, 1)
-
-        name = index.data(Qt.ItemDataRole.DisplayRole) or ""
-        duration = index.data(Qt.ItemDataRole.UserRole + 1) or "—"
-        size = index.data(Qt.ItemDataRole.UserRole + 2) or "—"
-        meta = "%s    %s" % (duration, size)
-        content = rect.adjusted(16 if selected else 12, 0, -12, 0)
-        painter.setFont(option.font)
-        metrics = painter.fontMetrics()
-        meta_width = metrics.horizontalAdvance(meta) + 8
-        name_width = max(24, content.width() - meta_width - 12)
-        name_rect = QRect(content.left(), content.top(), name_width, content.height())
-        meta_rect = QRect(content.right() - meta_width + 1, content.top(),
-                          meta_width, content.height())
-        elided = metrics.elidedText(str(name), Qt.TextElideMode.ElideMiddle, name_rect.width())
-        painter.setPen(QColor(name_color))
-        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
-        painter.setPen(QColor(meta_color))
-        painter.drawText(meta_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, meta)
-        painter.restore()
+            theme.icon("play", "ARROW").paint(p, 72, y-9, 18, 18)
+        p.restore()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(13, 20, 37, 165))
+        p.drawRoundedRect(46, y+4, 22, 16, 4, 4)
+        font = QFont(option.font)
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.setPen(Qt.white)
+        p.drawText(QRect(46, y+3, 22, 17), Qt.AlignCenter, str(index.row()+1))
+        font.setPixelSize(14)
+        p.setFont(font)
+        p.setPen(QColor(c["TEXT"]))
+        text = os.path.basename(index.data(Qt.UserRole) or index.data())
+        width = r.width()
+        right = width - 51
+        show_size = width >= 590
+        end = right - (96 if show_size else 0)
+        span = max(20, end-218)
+        p.drawText(QRect(131, y-21, span, 22), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(text, Qt.ElideMiddle, span))
+        flags = Qt.AlignVCenter | Qt.AlignRight
+        p.drawText(QRect(end-82, y-15, 82, 30), flags, index.data(Qt.UserRole+1) or "—")
+        p.setPen(QColor(c["MUTED"]))
+        if show_size:
+            p.drawText(QRect(right-90, y-15, 90, 30), flags, index.data(Qt.UserRole+2) or "—")
+        font.setPixelSize(12)
+        p.setFont(font)
+        meta = index.data(Qt.UserRole + 4) or ""
+        p.drawText(QRect(131, y+2, span, 20), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(meta, Qt.ElideRight, span))
+        theme.icon("x", "MUTED").paint(p, width-32, y-7, 14, 14)
+        p.restore()
 
 
-# ==================== 自定义控件 ====================
 class FileListWidget(QListWidget):
     """支持外部文件拖放和内部拖拽排序的列表控件"""
     files_dropped = Signal(list)
     reordered = Signal()
+    details_changed = Signal()
+    remove_requested = Signal()
+    browse_requested = Signal()
 
     def __init__(self, parent=None, empty_text="拖拽文件到此处\n或点击「添加文件」"):
         super().__init__(parent)
+        self._detail_workers, self._pending = [], []
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)
@@ -280,17 +284,62 @@ class FileListWidget(QListWidget):
         self.model().modelReset.connect(self._sync_empty)
         self._sync_empty()
 
+    def next_batch(self, config):
+        if self._detail_workers or not self._pending:
+            return
+        entries = {self.item(i).data(Qt.UserRole) for i in range(self.count())}
+        paths = [p for p in dict.fromkeys(self._pending) if p in entries]
+        self._pending.clear()
+        if not paths:
+            return
+        worker = _DurationWorker(config.get("ffmpeg_path", ""), config.get("ffprobe_path", ""),
+                                 paths, max(0, 16 - (len(entries)-len(paths))))
+        self._config = config
+        self._detail_workers.append(worker)
+        worker.found.connect(self._detail)
+        worker.finished.connect(self._done)
+        worker.start()
+
+    def _done(self):
+        self._detail_workers.clear()
+        self.next_batch(self._config)
+
+    def _detail(self, path, info, img):
+        from ffmpeg_core import FFmpegWrapper
+        if not info:
+            return
+        for n in range(self.count()):
+            item = self.item(n)
+            if item.data(Qt.UserRole) == path:
+                item.setData(Qt.UserRole+1, FFmpegWrapper.format_duration(info["duration"]))
+                item.setData(Qt.UserRole+4, meta_text(info))
+                item.setData(Qt.UserRole+5, img)
+                item.setData(Qt.UserRole+6, info["duration"])
+                self.details_changed.emit()
+                break
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if item and event.button() == Qt.LeftButton and pos.x() > self.viewport().width()-42:
+            self.clearSelection()
+            item.setSelected(True)
+            self.remove_requested.emit()
+            return
+        if not self.count() and event.button() == Qt.LeftButton:
+            self.browse_requested.emit()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Delete:
+            self.remove_requested.emit()
+            return
+        super().keyPressEvent(event)
+
     def refresh_empty_icon(self):
-        import ui.theme as theme_mod
-        path = theme_mod.UI_ICONS.get("__ICON_FILE__", "")
-        if path and os.path.exists(path):
-            pixmap = QPixmap(path).scaled(
-                40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self._empty_icon.setPixmap(pixmap)
-            self._empty_icon.setFixedHeight(40)
-        else:
-            self._empty_icon.clear()
-            self._empty_icon.setFixedHeight(0)
+        self._empty_icon.setPixmap(theme.icon("tray", "LINK", 48).pixmap(48, 48))
+        self._empty_icon.setFixedHeight(50)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -381,7 +430,7 @@ class DropLineEdit(QLineEdit):
             for url in event.mimeData().urls():
                 if url.isLocalFile():
                     fp = url.toLocalFile()
-                    if os.path.isfile(fp):
+                    if os.path.isfile(fp) or (getattr(self, "allow_directory", False) and os.path.isdir(fp)):
                         self.file_dropped.emit(fp)
                         event.acceptProposedAction()
                         break
@@ -389,88 +438,69 @@ class DropLineEdit(QLineEdit):
             super().dropEvent(event)
 
 # ==================== 左侧导航 ====================
-class NavRail(QWidget):
+class NavRail(QFrame):
     page_changed = Signal(int)
     theme_toggled = Signal()
+    titles = ("合并视频", "压缩视频", "视频水印", "PDF 工具", "设置")
+    symbols = ("merge", "shrink", "water", "doc", "settings")
 
     def __init__(self, icons, parent=None):
         super().__init__(parent)
-        self.setObjectName("navRail")
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedWidth(208)
-        self._nav_keys = [
-            "__NAV_MERGE__", "__NAV_COMPRESS__",
-            "__NAV_WATERMARK__", "__NAV_PDF__", "__NAV_SETTINGS__",
-        ]
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 24, 16, 16)
-        layout.setSpacing(8)
-
-        brand = QLabel(APP_NAME)
-        brand.setObjectName("brandTitle")
-        sub = QLabel(APP_TAGLINE)
-        sub.setObjectName("brandSub")
-        layout.addWidget(brand)
-        layout.addWidget(sub)
-        layout.addSpacing(16)
-
+        self.setObjectName("rail")
+        self.setFixedWidth(210)
+        box = layout(self, margins=(13, 23, 13, 18), gap=5)
+        self.logo = QLabel()
+        self.logo.setPixmap(theme.icon("logo", size=38).pixmap(38, 38))
+        self.brand = label("媒体工具箱", "brand")
+        box.addWidget(row(self.logo, self.brand, None, margins=(10, 0, 0, 17)))
         self.group = QButtonGroup(self)
-        self.group.setExclusive(True)
-        labels = ["合并视频", "压缩视频", "视频水印", "PDF 工具"]
-        self._nav_btns = []
-        for i, text in enumerate(labels):
-            btn = self._make_item(icons.get(self._nav_keys[i], ""), text)
-            self.group.addButton(btn, i)
-            self._nav_btns.append(btn)
-            layout.addWidget(btn)
-
-        layout.addStretch(1)
-        btn_set = self._make_item(icons.get("__NAV_SETTINGS__", ""), "设置")
-        self.group.addButton(btn_set, 4)
-        self._nav_btns.append(btn_set)
-        layout.addWidget(btn_set)
-
-        self.btn_theme = QPushButton("切换为深色")
-        self.btn_theme.setObjectName("themeToggle")
-        self.btn_theme.setCursor(Qt.PointingHandCursor)
-        self.btn_theme.clicked.connect(self.theme_toggled.emit)
-        layout.addWidget(self.btn_theme)
-
-        self.lbl_ff = QLabel()
-        self.lbl_ff.setObjectName("navStatus")
-        self.lbl_ff.setWordWrap(True)
-        layout.addWidget(self.lbl_ff)
-
-        self.group.button(0).setChecked(True)
-        self.group.buttonClicked.connect(
-            lambda btn: self.page_changed.emit(self.group.id(btn)))
-
-    def _make_item(self, icon_path, text):
-        btn = QPushButton("  " + text)
-        btn.setObjectName("navItem")
-        btn.setCheckable(True)
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        if icon_path:
-            btn.setIcon(QIcon(icon_path))
+        self.headers = []
+        for i, title in enumerate(self.titles):
+            if i in (0, 3):
+                header = label("   视频" if not i else "   文档", "muted")
+                self.headers.append(header)
+                box.addSpacing(9)
+                box.addWidget(header)
+            if i == 4:
+                box.addStretch()
+            btn = button("  " + title, self.symbols[i], "nav", title)
+            btn.setCheckable(True)
             btn.setIconSize(QSize(20, 20))
-        return btn
+            self.group.addButton(btn, i)
+            box.addWidget(btn)
+        self.group.button(0).setChecked(True)
+        self.group.idClicked.connect(self.page_changed.emit)
+        self.group.idClicked.connect(self.refresh_icons)
+        self.themes = Segments(["浅色", "深色"], symbols=["sun", "moon"])
+        self.themes.currentIndexChanged.connect(
+            lambda i: self.theme_toggled.emit() if bool(i) != (theme.UI_THEME == "dark") else None)
+        box.addWidget(self.themes)
+        box.addSpacing(9)
+        box.addWidget(rule())
+        self.status = label("", "muted")
+        self.status.setMargin(9)
+        box.addWidget(self.status)
+        self.refresh_icons(icons)
 
-    def refresh_icons(self, icons):
-        for btn, key in zip(self._nav_btns, self._nav_keys):
-            path = icons.get(key, "")
-            if path:
-                btn.setIcon(QIcon(path))
-                btn.setIconSize(QSize(20, 20))
+    def compact(self, enabled):
+        self.setFixedWidth(77 if enabled else 210)
+        for i, title in enumerate(self.titles):
+            self.group.button(i).setText("" if enabled else "  " + title)
+        for item in [self.brand, self.themes, self.status, *self.headers]:
+            item.setVisible(not enabled)
+
+    def refresh_icons(self, icons=None):
+        for i, name in enumerate(self.symbols):
+            b = self.group.button(i)
+            theme.tint(b, name, "LINK" if b.isChecked() else "ARROW", 20)
 
     def set_theme_label(self, name):
-        if name == "dark":
-            self.btn_theme.setText("切换为浅色")
-        else:
-            self.btn_theme.setText("切换为深色")
+        self.themes.blockSignals(True)
+        self.themes.setCurrentIndex(int(name == "dark"))
+        self.themes.blockSignals(False)
 
     def set_ffmpeg_status(self, ok):
-        if ok:
-            self.lbl_ff.setText("FFmpeg 已就绪")
-        else:
-            self.lbl_ff.setText("未找到 FFmpeg")
+        self.status.setTextFormat(Qt.RichText)
+        color = theme.colors()["SUCCESS" if ok else "ERROR"]
+        self.status.setText(f'<span style="color:{color}">●</span>　FFmpeg ' +
+                            ("已就绪" if ok else "不可用"))

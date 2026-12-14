@@ -1,4 +1,5 @@
 @echo off
+chcp 936 >nul
 cd /d "%~dp0"
 echo ========================================
 echo   MediaKit 打包
@@ -10,11 +11,11 @@ set /p choice=请选择 1 或 2:
 if "%choice%"=="" set choice=2
 if "%choice%"=="1" (
     call "%~dp0build-exe.bat"
-    exit /b %errorlevel%
+    exit /b
 )
 if "%choice%"=="2" (
     call "%~dp0build-portable.bat"
-    exit /b %errorlevel%
+    exit /b
 )
 echo 无效选择。
 pause

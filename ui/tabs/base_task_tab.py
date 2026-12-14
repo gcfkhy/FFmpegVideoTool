@@ -32,6 +32,8 @@ class BaseTaskTab(QWidget):
         return False
 
     def _arm_running_ui(self):
+        self.body.setEnabled(False)
+        self.taskbar.begin(self.worker)
         button = self.start_button()
         button.setEnabled(False)
         button.setText("处理中…")
@@ -42,6 +44,8 @@ class BaseTaskTab(QWidget):
         self.progress.setValue(0)
 
     def _finish_ui_reset(self):
+        self.body.setEnabled(True)
+        self.taskbar.end()
         button = self.start_button()
         button.setEnabled(True)
         button.setText(self.start_button_text())

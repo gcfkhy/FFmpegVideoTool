@@ -1,62 +1,22 @@
 # -*- coding: utf-8 -*-
 import os
+from ui.controls import (
+    label, button, row, card, heading, field, Switch, Segments, page, finish_page, spin,
+)
+from ui.controls import WatermarkPreview
 from functools import partial
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QProgressBar,
-    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QStackedWidget,
-    QButtonGroup, QSizePolicy, QToolButton,
+    QWidget, QLineEdit, QDoubleSpinBox, QFileDialog, QStackedWidget, QSizePolicy,
 )
-from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QIcon
 
 from pdf_tools import (
     PdfWorker, DOC_EXTS, PPT_EXTS, PDF_EXTS, font_path, collect_files,
     word_to_pdf, ppt_to_pdf, set_pdf_permissions, add_text_watermark,
     convert_to_image_pdf,
 )
-from ui import theme as theme_mod
 from ui.theme import msg_info, msg_warn
-from ui.widgets import (
-    DropLineEdit, _fix_input_heights, form_label, set_role, hug_cards,
-    WrapLabel, retint,
-)
-
-
-class _Page(QWidget):
-    """未选中的子页不参与高度计算，否则卡片会被最高的子页撑开。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._active = True
-
-    def set_active(self, active):
-        if self._active == active:
-            return
-        self._active = active
-        self.updateGeometry()
-
-    def hasHeightForWidth(self):
-        return True
-
-    def heightForWidth(self, width):
-        if not self._active:
-            return 0
-        layout = self.layout()
-        if layout is not None and layout.hasHeightForWidth():
-            return layout.heightForWidth(max(1, width))
-        return super().sizeHint().height()
-
-    def sizeHint(self):
-        if not self._active:
-            return QSize(0, 0)
-        return super().sizeHint()
-
-    def minimumSizeHint(self):
-        if not self._active:
-            return QSize(0, 0)
-        return super().minimumSizeHint()
+from ui.widgets import DropLineEdit, retint
 
 
 class _FitStack(QStackedWidget):
@@ -103,331 +63,119 @@ class PdfTab(QWidget):
         self._init_ui()
 
     def _init_ui(self):
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        content.setObjectName("pageContent")
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(16)
-
-        # 处理功能：平铺直选卡片 + 对应参数
-        mode_group = QGroupBox("处理功能")
-        mv = QVBoxLayout(mode_group)
-        mv.setContentsMargins(0, 0, 0, 0)
-        mv.setSpacing(8)
-        self.mode_btns = []
-        self._mode_icon_keys = [
-            "__PDF_WORD__", "__PDF_PPT__", "__PDF_LOCK__",
-            "__PDF_TYPE__", "__PDF_IMAGE__",
-        ]
-        self.mode_group_box = QButtonGroup(self)
-        self.mode_group_box.setExclusive(True)
-        cards = QHBoxLayout()
-        cards.setSpacing(0)
-        names = ["Word 转 PDF", "PPT 转 PDF", "PDF 权限限制",
-                 "PDF 文字水印", "PDF 转图片并加水印"]
-        for i, name in enumerate(names):
-            btn = QToolButton()
-            btn.setObjectName("modeCard")
-            btn.setText(name)
-            btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            btn.setIconSize(QSize(18, 18))
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            btn.setMinimumHeight(64)
-            btn.setProperty("iconKey", self._mode_icon_keys[i])
-            if i == 0:
-                btn.setProperty("seg", "first")
-            elif i == len(names) - 1:
-                btn.setProperty("seg", "last")
-            else:
-                btn.setProperty("seg", "mid")
-            btn.toggled.connect(lambda _checked, b=btn: self._apply_mode_icon(b))
-            self.mode_group_box.addButton(btn, i)
-            cards.addWidget(btn, 1)
-            self.mode_btns.append(btn)
-        mv.addLayout(cards)
-        self.stack = _FitStack()
-        self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
-        mv.addWidget(self.stack)
-        self.stack.addWidget(self._build_word_page())
-        self.stack.addWidget(self._build_ppt_page())
-        self.stack.addWidget(self._build_perm_page())
-        self.stack.addWidget(self._build_wm_page())
-        self.stack.addWidget(self._build_img_page())
-        layout.addWidget(mode_group)
-
-        # 输入输出（位于功能选择与参数下方）
-        io_group = QGroupBox("输入 / 输出")
-        g = QGridLayout(io_group)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setHorizontalSpacing(16)
-        g.setVerticalSpacing(8)
-        g.addWidget(form_label("源路径:"), 0, 0)
+        box = page(self)
+        self.modes = Segments(["Word 转 PDF", "PPT 转 PDF", "PDF 权限限制", "PDF 文字水印",
+                               "PDF 转图片并加水印"], height=34)
+        self.mode_group_box = self.modes.group
+        self.mode_btns = self.mode_group_box.buttons()
+        box.addWidget(self.modes)
+        self._picked_files = []
         self.txt_input = DropLineEdit()
-        self.txt_input.setPlaceholderText("可拖入文件或文件夹，文件夹将递归处理")
-        self.btn_browse_dir = QPushButton("选目录...")
-        self.btn_browse_file = QPushButton("选文件...")
-        set_role(self.btn_browse_dir, "secondary")
-        set_role(self.btn_browse_file, "secondary")
-        g.addWidget(self.txt_input, 0, 1)
-        g.addWidget(self.btn_browse_dir, 0, 2)
-        g.addWidget(self.btn_browse_file, 0, 3)
-        g.addWidget(form_label("输出目录:"), 1, 0)
+        self.txt_input.textChanged.connect(lambda: self._picked_files.clear())
+        self.txt_input.allow_directory = True
+        self.txt_input.setPlaceholderText("拖入单个文件或文件夹，可递归处理")
+        self.btn_browse_dir = button("选择文件夹", "folder")
+        self.btn_browse_file = button("选择文件", "add", "add")
+        box.addWidget(heading("文件与目录", None, self.btn_browse_dir))
         self.txt_output = QLineEdit()
-        self.btn_browse_out = QPushButton("浏览...")
-        set_role(self.btn_browse_out, "secondary")
-        g.addWidget(self.txt_output, 1, 1)
-        g.addWidget(self.btn_browse_out, 1, 2)
-        self.lbl_out_hint = QLabel("")
-        self.lbl_out_hint.setObjectName("info")
-        self.lbl_out_hint.setWordWrap(True)
-        g.addWidget(self.lbl_out_hint, 2, 1, 1, 3)
-        g.setColumnStretch(1, 1)
-        layout.addWidget(io_group)
-
-        # 开始按钮 + 取消按钮
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.btn_start = QPushButton("开始处理")
-        self.btn_start.setObjectName("primary")
-        self.btn_start.setMinimumHeight(40)
-        self.btn_start.setCursor(Qt.PointingHandCursor)
-        self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setObjectName("cancel")
-        self.btn_cancel.setMinimumHeight(40)
-        self.btn_cancel.setVisible(False)
-        btn_row.addWidget(self.btn_start, 1)
-        btn_row.addWidget(self.btn_cancel)
-        layout.addLayout(btn_row)
-
-        # 进度与日志
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("%p%")
-        layout.addWidget(self.progress)
-        self.log = QPlainTextEdit()
-        self.log.setMaximumBlockCount(2000)
-        self.log.setMinimumHeight(120)
-        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.log.setReadOnly(True)
-        self.log.setPlaceholderText("处理日志会显示在这里")
-        layout.addWidget(self.log, 1)
-
-        # 信号
+        self.txt_output.setPlaceholderText("选择输出目录")
+        self.btn_browse_out = button("浏览…", role="secondary")
+        box.addWidget(card(row("输入文件", (self.txt_input, 1), self.btn_browse_file, height=55),
+                           row("输出目录", (self.txt_output, 1), self.btn_browse_out, height=55)))
+        self.lbl_out_hint = label("", "sub", True)
+        box.addWidget(self.lbl_out_hint)
+        self.section_name = label("转换设置", "heading")
+        box.addWidget(self.section_name)
+        self.stack = _FitStack()
+        self.preview = WatermarkPreview(self, document=True)
+        for detail in ["需要本机安装 Microsoft Word。转换时接受修订、移除批注，保留 Word 原件。",
+                       "需要本机安装 Microsoft PowerPoint。原文件不会被修改。支持 PPT、PPTX 和 PPTM，可批量转换。"]:
+            self.stack.addWidget(card(row(label(detail, wrap=True), height=90)))
+        self.txt_password = QLineEdit()
+        self.txt_password.setEchoMode(QLineEdit.Password)
+        self.txt_password.setPlaceholderText("设置权限密码")
+        self.btn_pw_toggle = button("显示")
+        self.btn_pw_toggle.clicked.connect(self._toggle_password)
+        checks = []
+        for key, title in [("print", "打印"), ("copy", "复制内容"),
+                           ("modify", "修改文档"), ("annot", "批注及表单")]:
+            control = Switch(title)
+            setattr(self, "chk_perm_" + key, control)
+            checks.append(field("允许" + title, control))
+        self.stack.addWidget(card(row("权限密码", (self.txt_password, 1), self.btn_pw_toggle,
+                                      height=60), *checks, row(label("打开文件无需密码。"), height=40)))
+        self.stack.addWidget(self._mark_panel("wm"))
+        self.stack.addWidget(self._mark_panel("img"))
+        self.side_preview = card(self.preview, row(label("页面示意  ·  非原文档"), None, height=40))
+        self.stack.setMinimumWidth(350)
+        box.addWidget(row((self.stack, 6), (self.side_preview, 4), gap=18))
+        box.addStretch()
+        self.btn_start = button("开始处理", "play", "primary")
+        finish_page(self, self.btn_start, "处理文档")
         self.btn_browse_dir.clicked.connect(self._browse_dir)
         self.btn_browse_file.clicked.connect(self._browse_file)
         self.btn_browse_out.clicked.connect(self._browse_out)
         self.btn_start.clicked.connect(self._start)
         self.btn_cancel.clicked.connect(self._cancel)
-        self.mode_group_box.idClicked.connect(self._on_mode_changed)
-        self.txt_input.file_dropped.connect(
-            lambda p: self.txt_input.setText(p))
-        self.refresh_icons(theme_mod.UI_ICONS)
-        self.mode_btns[0].setChecked(True)
+        self.modes.currentIndexChanged.connect(self._on_mode_changed)
+        self.txt_input.file_dropped.connect(self.txt_input.setText)
+        self.txt_output.textChanged.connect(self._update_hint)
         self._on_mode_changed(0)
-        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        hug_cards(content)
-        _fix_input_heights(content)
 
-        # 内容装入滚动区域，窗口不够高时可滚动，避免卡片被挤压导致控件重叠
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
+    def _mark_panel(self, tag):
+        img = tag == "img"
+        text = QLineEdit("示例水印文字")
+        setattr(self, f"txt_{tag}_text", text)
+        text.textChanged.connect(self.preview.update)
+        def number(key, a, b, v, suffix=""):
+            widget = spin(a, b, v, suffix)
+            widget.valueChanged.connect(self.preview.update)
+            setattr(self, f"spn_{tag}_{key}", widget)
+            return widget
 
-    def _build_word_page(self):
-        page = _Page()
-        v = QVBoxLayout(page)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
-        hint = WrapLabel("需要本机安装 Microsoft Word；自动接受修订并删除批注，"
-                         "原 Word 文件不会被修改。输出目录留空时输出到源目录旁的 *_PDF 文件夹")
-        hint.setObjectName("info")
-        v.addWidget(hint)
-        return page
-
-    def _build_ppt_page(self):
-        page = _Page()
-        v = QVBoxLayout(page)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
-        hint = WrapLabel("需要本机安装 Microsoft PowerPoint；原 PPT 文件不会被修改。"
-                         "可选单个文件，或选择文件夹递归批量转换 ppt、pptx、pptm。"
-                         "输出目录留空时输出到源目录旁的 *_PDF 文件夹")
-        hint.setObjectName("info")
-        v.addWidget(hint)
-        return page
-
-    def _build_perm_page(self):
-        page = _Page()
-        v = QVBoxLayout(page)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
-        row = QHBoxLayout()
-        row.setSpacing(16)
-        row.addWidget(form_label("权限密码:"))
-        self.txt_password = QLineEdit()
-        self.txt_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_password.setText("1234567890")
-        self.btn_pw_toggle = QPushButton("显示")
-        set_role(self.btn_pw_toggle, "secondary")
-        self.btn_pw_toggle.setFixedHeight(40)
-        self.btn_pw_toggle.setFixedWidth(72)
-        self.btn_pw_toggle.clicked.connect(self._toggle_password)
-        row.addWidget(self.txt_password, 1)
-        row.addWidget(self.btn_pw_toggle)
-        v.addLayout(row)
-        perms_row = QHBoxLayout()
-        perms_row.setSpacing(16)
-        perms_row.addWidget(form_label("允许操作:"))
-        self.chk_perm_print = QCheckBox("打印")
-        self.chk_perm_copy = QCheckBox("复制内容")
-        self.chk_perm_modify = QCheckBox("修改文档")
-        self.chk_perm_annot = QCheckBox("批注/表单")
-        for c in (self.chk_perm_print, self.chk_perm_copy,
-                  self.chk_perm_modify, self.chk_perm_annot):
-            perms_row.addWidget(c)
-        perms_row.addStretch()
-        v.addLayout(perms_row)
-        hint = WrapLabel("未勾选的操作将被禁止，打开 PDF 始终无需密码")
-        hint.setObjectName("info")
-        v.addWidget(hint)
-        warn = WrapLabel("输出目录留空时将覆盖原文件，建议先备份")
-        warn.setObjectName("warning")
-        v.addWidget(warn)
-        return page
-
-    def _build_wm_page(self):
-        page = _Page()
-        g = QGridLayout(page)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setHorizontalSpacing(16)
-        g.setVerticalSpacing(8)
-        g.addWidget(form_label("水印文字:"), 0, 0)
-        self.txt_wm_text = QLineEdit("示例水印文字")
-        g.addWidget(self.txt_wm_text, 0, 1)
-        g.addWidget(form_label("字号:"), 0, 2)
-        self.spn_wm_size = QSpinBox()
-        self.spn_wm_size.setRange(6, 120)
-        self.spn_wm_size.setValue(18)
-        g.addWidget(self.spn_wm_size, 0, 3)
-        g.addWidget(form_label("行数:"), 1, 0)
-        self.spn_wm_rows = QSpinBox()
-        self.spn_wm_rows.setRange(1, 20)
-        self.spn_wm_rows.setValue(5)
-        g.addWidget(self.spn_wm_rows, 1, 1)
-        g.addWidget(form_label("列数:"), 1, 2)
-        self.spn_wm_cols = QSpinBox()
-        self.spn_wm_cols.setRange(1, 20)
-        self.spn_wm_cols.setValue(3)
-        g.addWidget(self.spn_wm_cols, 1, 3)
-        g.addWidget(form_label("角度:"), 2, 0)
-        self.spn_wm_angle = QSpinBox()
-        self.spn_wm_angle.setRange(0, 90)
-        self.spn_wm_angle.setValue(35)
-        g.addWidget(self.spn_wm_angle, 2, 1)
-        g.addWidget(form_label("透明度(%):"), 2, 2)
-        self.spn_wm_alpha = QSpinBox()
-        self.spn_wm_alpha.setRange(5, 100)
-        self.spn_wm_alpha.setValue(20)
-        g.addWidget(self.spn_wm_alpha, 2, 3)
-        hint = WrapLabel("文字保留可选中，文件体积几乎不变")
-        hint.setObjectName("info")
-        g.addWidget(hint, 3, 0, 1, 4)
-        warn = WrapLabel("输出目录留空时将覆盖原文件，建议先备份")
-        warn.setObjectName("warning")
-        g.addWidget(warn, 4, 0, 1, 4)
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
-        return page
-
-    def _build_img_page(self):
-        page = _Page()
-        g = QGridLayout(page)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setHorizontalSpacing(16)
-        g.setVerticalSpacing(8)
-        g.addWidget(form_label("水印文字:"), 0, 0)
-        self.txt_img_text = QLineEdit("示例水印文字")
-        g.addWidget(self.txt_img_text, 0, 1)
-        g.addWidget(form_label("字号:"), 0, 2)
-        self.spn_img_size = QSpinBox()
-        self.spn_img_size.setRange(6, 200)
-        self.spn_img_size.setValue(36)
-        g.addWidget(self.spn_img_size, 0, 3)
-        g.addWidget(form_label("行数:"), 1, 0)
-        self.spn_img_rows = QSpinBox()
-        self.spn_img_rows.setRange(1, 20)
-        self.spn_img_rows.setValue(5)
-        g.addWidget(self.spn_img_rows, 1, 1)
-        g.addWidget(form_label("列数:"), 1, 2)
-        self.spn_img_cols = QSpinBox()
-        self.spn_img_cols.setRange(1, 20)
-        self.spn_img_cols.setValue(2)
-        g.addWidget(self.spn_img_cols, 1, 3)
-        g.addWidget(form_label("角度:"), 2, 0)
-        self.spn_img_angle = QSpinBox()
-        self.spn_img_angle.setRange(0, 90)
-        self.spn_img_angle.setValue(35)
-        g.addWidget(self.spn_img_angle, 2, 1)
-        g.addWidget(form_label("透明度(%):"), 2, 2)
-        self.spn_img_alpha = QSpinBox()
-        self.spn_img_alpha.setRange(5, 100)
-        self.spn_img_alpha.setValue(30)
-        g.addWidget(self.spn_img_alpha, 2, 3)
-        g.addWidget(form_label("清晰度:"), 3, 0)
-        self.spn_img_quality = QSpinBox()
-        self.spn_img_quality.setRange(10, 100)
-        self.spn_img_quality.setValue(85)
-        g.addWidget(self.spn_img_quality, 3, 1)
-        g.addWidget(form_label("渲染倍率:"), 3, 2)
-        self.spn_img_zoom = QDoubleSpinBox()
-        self.spn_img_zoom.setRange(1.0, 4.0)
-        self.spn_img_zoom.setSingleStep(0.1)
-        self.spn_img_zoom.setValue(1.5)
-        g.addWidget(self.spn_img_zoom, 3, 3)
-        hint = WrapLabel("每页转为图片后加水印，文字无法选中提取，防止二次编辑")
-        hint.setObjectName("info")
-        g.addWidget(hint, 4, 0, 1, 4)
-        warn = WrapLabel("输出目录留空时将覆盖原文件，建议先备份")
-        warn.setObjectName("warning")
-        g.addWidget(warn, 5, 0, 1, 4)
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
-        return page
+        rows = [row("水印文字", (text, 1), height=56),
+                field("不透明度", number("alpha", 5, 100, 30 if img else 20, "%")),
+                field("旋转角度", number("angle", 0, 90, 35, "°")),
+                field("字号", number("size", 6, 200 if img else 120, 36 if img else 18)),
+                field("平铺排列", number("rows", 1, 20, 5, " 行"),
+                      number("cols", 1, 20, 2 if img else 3, " 列"))]
+        if img:
+            self.spn_img_zoom = QDoubleSpinBox()
+            self.spn_img_zoom.setRange(1.0, 4.0)
+            self.spn_img_zoom.setSingleStep(.1)
+            self.spn_img_zoom.setValue(1.5)
+            self.spn_img_zoom.setSuffix(" ×")
+            rows += [field("图片质量", number("quality", 10, 100, 85, "%")),
+                     field("渲染倍率", self.spn_img_zoom)]
+        rows.append(row(label("页面转为图片后无法选择文字。" if img else "保留可选择的文字。"), height=40))
+        if img:
+            for item in rows:
+                item.setMinimumHeight(41)
+        return card(*rows)
 
     def _current_mode(self):
-        btn = self.mode_group_box.checkedButton()
-        return self.mode_btns.index(btn) if btn else self.MODE_WORD
+        return self.mode_group_box.checkedId()
 
     def _on_mode_changed(self, idx):
         self.stack.setCurrentIndex(idx)
-        hints = {
-            self.MODE_WORD: "输出目录留空时，输出到源目录旁的 *_PDF 文件夹",
-            self.MODE_PPT: "输出目录留空时，输出到源目录旁的 *_PDF 文件夹",
-            self.MODE_PERM: "输出目录留空时，将覆盖原 PDF 文件",
-            self.MODE_WM: "输出目录留空时，将覆盖原 PDF 文件",
-            self.MODE_IMG: "输出目录留空时，将覆盖原 PDF 文件",
-        }
-        self.lbl_out_hint.setText(hints.get(idx, ""))
-        overwrite = idx in (self.MODE_PERM, self.MODE_WM, self.MODE_IMG)
+        self.section_name.setText(("转换设置", "转换设置", "文档权限", "水印与预览", "图片与水印")[idx])
+        self.side_preview.setVisible(idx >= 2)
+        self._update_hint()
+        self.preview.update()
+        self._fit_stack()
+
+    def _update_hint(self):
+        overwrite = self._current_mode() >= 2 and not self.txt_output.text().strip()
+        self.lbl_out_hint.setText("留空将替换原 PDF，建议先选择独立输出目录。" if overwrite else
+                                  "输出到所选目录。" if self.txt_output.text().strip() else
+                                  "默认在源目录旁新建 *_PDF 文件夹，保留原件。")
         self.lbl_out_hint.setProperty("tone", "warning" if overwrite else "")
         retint(self.lbl_out_hint)
-        self._fit_stack()
 
     def _fit_stack(self):
         current = self.stack.currentIndex()
         for i in range(self.stack.count()):
             widget = self.stack.widget(i)
-            if isinstance(widget, _Page):
-                widget.set_active(i == current)
             if i == current:
                 widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             else:
@@ -444,18 +192,7 @@ class PdfTab(QWidget):
         self.btn_pw_toggle.setText("隐藏" if hidden else "显示")
 
     def refresh_icons(self, icons):
-        self._mode_icons = icons or {}
-        for btn in self.mode_btns:
-            self._apply_mode_icon(btn)
-
-    def _apply_mode_icon(self, btn):
-        icons = getattr(self, "_mode_icons", None) or {}
-        key = btn.property("iconKey") or ""
-        on_key = key[:-2] + "_ON__" if key.endswith("__") else key
-        path = icons.get(on_key if btn.isChecked() else key, "") or icons.get(key, "")
-        if path:
-            btn.setIcon(QIcon(path))
-            btn.setIconSize(QSize(18, 18))
+        self.preview.update()
 
     def _browse_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择目录")
@@ -473,7 +210,9 @@ class PdfTab(QWidget):
             flt = "PDF 文件 (*.pdf);;所有文件 (*)"
         files, _ = QFileDialog.getOpenFileNames(self, "选择文件", last_dir, flt)
         if files:
-            self.txt_input.setText(files[0])
+            self.txt_input.setText(files[0] if len(files) == 1 else f"已选 {len(files)} 个文件")
+            self._picked_files = list(files)
+            self.txt_input.setToolTip("\n".join(files[:30]))
             self.config.set("last_output_dir", os.path.dirname(files[0]))
 
     def _browse_out(self):
@@ -482,6 +221,8 @@ class PdfTab(QWidget):
             self.txt_output.setText(d)
 
     def _collect_inputs(self):
+        if self._picked_files:
+            return list(self._picked_files)
         src = self.txt_input.text().strip()
         if not src:
             return []
@@ -496,13 +237,26 @@ class PdfTab(QWidget):
         else:
             exts = PDF_EXTS
         files = collect_files(self._collect_inputs(), exts)
-        if mode == self.MODE_PPT:
+        if mode in (self.MODE_WORD, self.MODE_PPT):
             files = [f for f in files
                      if not os.path.basename(f).startswith("~$")]
         if not files:
             msg_warn(self, "提示", "未找到待处理的文件")
             return
         out_dir = self.txt_output.text().strip()
+        from pdf_tools import _batch_outputs
+        try:
+            targets = _batch_outputs(files, out_dir, office=mode < self.MODE_PERM)
+        except ValueError as exc:
+            msg_warn(self, "输出冲突", str(exc))
+            return
+        existing = sum(os.path.exists(path) for path in targets)
+        if existing:
+            from ui.theme import msg_question
+            from PySide6.QtWidgets import QMessageBox
+            if msg_question(self, "替换原 PDF？",
+                            f"目标位置已有 {existing} 个同名文件，处理成功后会替换这些文件。") != QMessageBox.Yes:
+                return
 
         if mode == self.MODE_WORD:
             task = partial(word_to_pdf, files, out_dir)
@@ -511,6 +265,10 @@ class PdfTab(QWidget):
             task = partial(ppt_to_pdf, files, out_dir)
             label = "PPT 转 PDF"
         elif mode == self.MODE_PERM:
+            if not self.txt_password.text().strip():
+                msg_warn(self, "提示", "请设置 PDF 权限密码")
+                self.txt_password.setFocus()
+                return
             task = partial(set_pdf_permissions, files, out_dir,
                            self.txt_password.text().strip(),
                            allow_print=self.chk_perm_print.isChecked(),
@@ -541,10 +299,12 @@ class PdfTab(QWidget):
                 quality=self.spn_img_quality.value())
             label = "PDF 转图片并加水印"
 
-        self.worker = PdfWorker(task, label)
+        self.worker = PdfWorker(task, label, total=len(files))
         self.worker.progress.connect(self.progress.setValue)
         self.worker.log.connect(self.log.appendPlainText)
         self.worker.finished_signal.connect(self._on_finished)
+        self.body.setEnabled(False)
+        self.taskbar.begin(self.worker, label)
         self.btn_start.setEnabled(False)
         self.btn_start.setText("处理中…")
         self.btn_cancel.setVisible(True)
@@ -561,6 +321,8 @@ class PdfTab(QWidget):
             self.worker.cancel()
 
     def _on_finished(self, success, msg):
+        self.taskbar.end()
+        self.body.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_start.setText("开始处理")
         self.btn_cancel.setVisible(False)

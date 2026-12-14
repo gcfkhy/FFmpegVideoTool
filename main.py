@@ -15,6 +15,7 @@ import debug_log
 from app_log import logger
 from config import Config
 from ui import theme
+from ui.controls import label, layout, row, button, rule
 from ui.widgets import NavRail
 from ui.tabs.merge_tab import MergeTab
 from ui.tabs.compress_tab import CompressTab
@@ -32,6 +33,9 @@ def _asset_path(name):
 
 
 def _window_icon():
+    new_icon = _asset_path("mediakit.ico")
+    if os.path.isfile(new_icon):
+        return QIcon(new_icon)
     jpg = _asset_path("icon.jpg")
     ico = _asset_path("icon.ico")
     if os.path.exists(jpg):
@@ -51,7 +55,9 @@ def _install_windows_frame_icon(widget):
     """
     if sys.platform != "win32":
         return
-    ico = _asset_path("icon.ico")
+    ico = _asset_path("mediakit.ico")
+    if not os.path.exists(ico):
+        ico = _asset_path("icon.ico")
     if not os.path.exists(ico):
         return
     import ctypes
@@ -87,8 +93,8 @@ class MainWindow(QMainWindow):
         self.config = Config()
         self._theme = self.config.get("theme", "light")
         self.setWindowTitle(theme.APP_NAME)
-        self.setMinimumSize(920, 680)
-        self.resize(1040, 760)
+        self.setMinimumSize(844, 590)
+        self.resize(1180, 800)
         self.setWindowIcon(_window_icon())
 
         root = QWidget()
@@ -109,32 +115,74 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
 
         h.addWidget(self.nav)
-        h.addWidget(self.stack, 1)
+        right = QWidget()
+        content = layout(right, gap=0)
+        self.collapse = button("", "side", "tiny", "切换侧栏")
+        self.collapse.clicked.connect(lambda: self.nav.setVisible(self.nav.isHidden()))
+        self.title = label(NavRail.titles[0], "title")
+        self.notice = label("", "sub")
+        self.notice.setSizePolicy(self.stack.sizePolicy())
+        self.statusBar().messageChanged.connect(self.notice.setText)
+        self.statusBar().hide()
+        content.addWidget(row(self.collapse, rule(True), self.title, None, self.notice,
+                              gap=13, margins=(21, 0, 29, 0), height=65))
+        content.addWidget(self.stack, 1)
+        h.addWidget(right, 1)
         self.setCentralWidget(root)
 
         self.nav.page_changed.connect(self.stack.setCurrentIndex)
+        self.stack.currentChanged.connect(lambda i: self.title.setText(NavRail.titles[i]))
         self.nav.theme_toggled.connect(self._toggle_theme)
         self.settings_tab.theme_changed.connect(self.set_theme)
         self.settings_tab.settings_saved.connect(self._sync_encode_speed)
         self.nav.set_theme_label(self._theme)
 
         ff_path = self.config.get("ffmpeg_path", "")
-        ff_ok = bool(ff_path and os.path.exists(ff_path))
+        ff_ok = bool(ff_path and os.path.isfile(ff_path) and
+                     os.path.isfile(self.config.get("ffprobe_path", "") or ""))
         self.nav.set_ffmpeg_status(ff_ok)
         if ff_ok:
             self.statusBar().showMessage("就绪")
         else:
-            self.statusBar().showMessage("未找到可用的 FFmpeg")
+            self.statusBar().showMessage("请检查 FFmpeg 和 FFprobe")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "nav"):
+            self.nav.compact(event.size().width() < 1010)
 
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, lambda: _install_windows_frame_icon(self))
 
+    def closeEvent(self, event):
+        # 避免销毁运行中的 QThread，或让 ffmpeg 在主窗口关闭后继续写入。
+        tabs = (self.merge_tab, self.compress_tab, self.watermark_tab, self.pdf_tab)
+        if any(tab.worker and tab.worker.isRunning() for tab in tabs):
+            event.ignore()
+            self.statusBar().showMessage("任务仍在运行，请先取消或等待完成再关闭窗口。")
+            return
+        probes = [self.settings_tab._nvenc_worker, *self.merge_tab._compat_workers]
+        for tab in (self.merge_tab, self.watermark_tab):
+            probes.extend(getattr(tab.file_list, "_detail_workers", []))
+        probes.extend(getattr(self.compress_tab, "_probes", []))
+        probes = [worker for worker in probes if worker is not None]
+        if any(worker.isRunning() for worker in probes):
+            event.ignore()
+            for worker in probes:
+                worker.requestInterruption()
+            self.statusBar().showMessage("正在结束媒体检测…")
+            QTimer.singleShot(150, self.close)
+            return
+        super().closeEvent(event)
+
     def _sync_encode_speed(self):
+        self.compress_tab.sync_defaults()
+        self.merge_tab._summary()
         speed = self.config.get("encode_speed", "balanced")
         for tab in (self.merge_tab, self.compress_tab, self.watermark_tab):
             tab.sync_speed(speed)
-        self.compress_tab.sync_codec(self.config.get("default_codec", "hevc"))
+
 
     def _toggle_theme(self):
         self.set_theme("light" if self._theme == "dark" else "dark")
@@ -150,15 +198,50 @@ class MainWindow(QMainWindow):
         self.merge_tab.refresh_theme_chrome()
         self.watermark_tab.refresh_theme_chrome()
         if persist:
-            self.config.set("theme", name)
+            try:
+                self.config.set("theme", name)
+            except OSError as exc:
+                theme.msg_warn(self, "主题已切换，无法保存设置", str(exc))
+
+
+def _self_test(app, window):
+    """供便携包验收使用，检查实际页面和两项随包程序，不写入用户偏好。"""
+    import subprocess
+
+    window.setAttribute(Qt.WA_DontShowOnScreen)
+    window.show()
+    try:
+        for mode in ("light", "dark"):
+            window.set_theme(mode, persist=False)
+            for index in range(window.stack.count()):
+                window.nav.group.button(index).click()
+                app.processEvents()
+                if window.stack.currentIndex() != index:
+                    return 2
+                if window.stack.currentWidget() is window.pdf_tab:
+                    for j, btn in enumerate(window.pdf_tab.mode_btns):
+                        btn.click()
+                        app.processEvents()
+                        if window.pdf_tab.stack.currentIndex() != j:
+                            return 3
+                if window.grab().isNull():
+                    return 4
+        for key in ("ffmpeg_path", "ffprobe_path"):
+            subprocess.run([window.config.get(key), "-version"], timeout=15, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return 0
+    except Exception:
+        logger.exception("程序自检失败")
+        return 1
+    finally:
+        worker = window.settings_tab._nvenc_worker
+        if worker:
+            worker.wait()
+        window.close()
 
 
 def main():
-    # Qt6 默认开启高 DPI。这两个属性只在 Qt5 里存在。
-    for attr in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
-        flag = getattr(Qt, attr, None)
-        if flag is not None:
-            QApplication.setAttribute(flag, True)
     try:
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -173,6 +256,8 @@ def main():
     debug_log.set_enabled(bool(config.get("merge_debug_log", True)))
     theme.apply_app_theme(app, config.get("theme", "light"))
     window = MainWindow()
+    if "--self-test" in sys.argv:
+        sys.exit(_self_test(app, window))
     window.show()
     sys.exit(app.exec())
 

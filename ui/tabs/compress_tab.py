@@ -1,27 +1,22 @@
 # -*- coding: utf-8 -*-
 import os
-import shutil
-
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QProgressBar,
-    QPlainTextEdit, QGroupBox, QFileDialog, QScrollArea, QSizePolicy,
-    QMessageBox,
+from ui import theme
+from ui.controls import (
+    label, button, layout, row, card, heading, field, Switch, page, speeds, finish_page,
+    output_row, spin, combo, confirm_output,
 )
+
+from PySide6.QtWidgets import QWidget, QFileDialog, QMessageBox
 from PySide6.QtCore import Qt
 
-import debug_log
 from ffmpeg_core import (
-    CODEC_LABELS, FFmpegWrapper, FFmpegWorker, NVENC_FALLBACK_NOTE, SPEED_LABELS,
-    codec_family_at, codec_family_index, effective_use_nvenc, encoder_label,
-    resolve_encoder, speed_index, speed_key_at,
+    CODEC_LABELS, FFmpegWrapper, FFmpegWorker, SPEED_LABELS, codec_family_at,
+    codec_family_index, encoder_label, mux_args, resolve_encoder, speed_index, speed_key_at,
 )
+from paths import same_file
 from ui.tabs.base_task_tab import BaseTaskTab
-from ui.theme import msg_info, msg_question, msg_warn
-from ui.widgets import (
-    DropLineEdit, _fill_speed_combo, _fix_input_heights,
-    form_label, set_role, hug_cards,
-)
+from ui.theme import msg_question, msg_warn
+from ui.widgets import DropLineEdit
 
 # ==================== 压缩页签 ====================
 class CompressTab(BaseTaskTab):
@@ -32,6 +27,11 @@ class CompressTab(BaseTaskTab):
         return "开始压缩"
 
     def finished_success_text(self, msg):
+        output = self.txt_output.text().strip()
+        if output and os.path.isfile(output):
+            size = FFmpegWrapper.format_size(os.path.getsize(output))
+            self.taskbar.show_output(output, f"已完成   {size}")
+            return f"压缩完成\n{size}\n{output}"
         return f"压缩完成\n{msg}"
 
     def finished_failure_text(self, msg):
@@ -43,155 +43,59 @@ class CompressTab(BaseTaskTab):
         self._init_ui()
 
     def _init_ui(self):
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        content.setObjectName("pageContent")
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(16)
-
-        # 文件选择
-        file_group = QGroupBox("文件")
-        file_layout = QGridLayout(file_group)
-        file_layout.setContentsMargins(0, 0, 0, 0)
-        file_layout.setHorizontalSpacing(16)
-        file_layout.setVerticalSpacing(8)
-        file_layout.addWidget(form_label("源文件:"), 0, 0)
+        box = page(self)
+        self._probes = []
+        self._pending_path = ""
+        self._resume = False
         self.txt_input = DropLineEdit()
-        self.txt_input.setPlaceholderText("可拖拽文件到此处")
-        self.btn_browse_in = QPushButton("浏览...")
-        set_role(self.btn_browse_in, "secondary")
-        file_layout.addWidget(self.txt_input, 0, 1)
-        file_layout.addWidget(self.btn_browse_in, 0, 2)
-        file_layout.addWidget(form_label("输出文件:"), 1, 0)
-        self.txt_output = QLineEdit()
-        self.txt_output.setPlaceholderText("留空则默认与源文件同目录")
-        self.btn_browse_out = QPushButton("浏览...")
-        set_role(self.btn_browse_out, "secondary")
-        file_layout.addWidget(self.txt_output, 1, 1)
-        file_layout.addWidget(self.btn_browse_out, 1, 2)
-        file_layout.setColumnStretch(1, 1)
-        layout.addWidget(file_group)
-
-        # 压缩设置
-        settings_group = QGroupBox("压缩设置")
-        s_layout = QGridLayout(settings_group)
-        s_layout.setContentsMargins(0, 0, 0, 0)
-        s_layout.setHorizontalSpacing(16)
-        s_layout.setVerticalSpacing(8)
-        s_layout.addWidget(form_label("输出格式:"), 0, 0)
-        self.cmb_format = QComboBox()
-        self.cmb_format.addItems(["同源格式", "MP4", "MKV", "AVI", "TS"])
-        s_layout.addWidget(self.cmb_format, 0, 1)
-        s_layout.addWidget(form_label("视频编码:"), 1, 0)
-        self.cmb_codec = QComboBox()
-        self.cmb_codec.addItems(list(CODEC_LABELS))
-        self.cmb_codec.setCurrentIndex(
-            codec_family_index(self.config.get("default_codec", "hevc")))
-        self.cmb_codec.setToolTip("用显卡还是软件编码，按设置页的「使用 NVENC 硬件编码」")
-        s_layout.addWidget(self.cmb_codec, 1, 1)
-        s_layout.addWidget(form_label("编码速度:"), 2, 0)
-        self.cmb_speed = QComboBox()
-        _fill_speed_combo(self.cmb_speed, self.config)
-        s_layout.addWidget(self.cmb_speed, 2, 1)
-        s_layout.addWidget(form_label("目标大小:"), 3, 0)
-        size_row = QHBoxLayout()
-        size_row.setSpacing(8)
-        self.cmb_size = QComboBox()
-        self.cmb_size.addItems(["500 MB", "1 GB", "2 GB", "自定义"])
-        self.cmb_size.setCurrentText("1 GB")
-        self.cmb_size.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.lbl_custom = QLabel("自定义:")
-        self.lbl_custom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.txt_custom = QSpinBox()
-        self.txt_custom.setRange(10, 99999)
-        self.txt_custom.setValue(1024)
-        self.txt_custom.setSuffix(" MB")
-        self.txt_custom.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.lbl_custom.setVisible(False)
-        self.txt_custom.setVisible(False)
-        size_row.addWidget(self.cmb_size, 1)
-        size_row.addWidget(self.lbl_custom)
-        size_row.addWidget(self.txt_custom, 1)
-        s_layout.addLayout(size_row, 3, 1)
-        s_layout.addWidget(form_label("音频码率:"), 4, 0)
-        self.spn_audio = QSpinBox()
-        self.spn_audio.setRange(32, 512)
-        self.spn_audio.setValue(128)
-        self.spn_audio.setSuffix(" kbps")
-        self.spn_audio.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        s_layout.addWidget(self.spn_audio, 4, 1)
-        s_layout.setColumnStretch(1, 1)
-        layout.addWidget(settings_group)
-
-        # 文件信息
-        info_group = QGroupBox("文件信息")
-        info_layout = QVBoxLayout(info_group)
-        info_layout.setContentsMargins(0, 0, 0, 0)
-        self.lbl_info = QLabel("尚未选择文件。选择或拖入视频后，这里会显示分辨率、时长、大小和编码。")
-        self.lbl_info.setObjectName("info")
-        self.lbl_info.setWordWrap(True)
-        info_layout.addWidget(self.lbl_info)
-        layout.addWidget(info_group)
-
-        # 开始按钮 + 取消按钮
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.btn_compress = QPushButton("开始压缩")
-        self.btn_compress.setObjectName("primary")
-        self.btn_compress.setMinimumHeight(40)
-        self.btn_compress.setCursor(Qt.PointingHandCursor)
-        self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setObjectName("cancel")
-        self.btn_cancel.setMinimumHeight(40)
-        self.btn_cancel.setVisible(False)
-        btn_row.addWidget(self.btn_compress, 1)
-        btn_row.addWidget(self.btn_cancel)
-        layout.addLayout(btn_row)
-
-        # 进度：放在开始按钮和日志之间，空闲时也占位
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("%p%")
-        layout.addWidget(self.progress)
-
-        # 日志占满窗口剩下的高度；窗口不够时整页滚动
-        self.log = QPlainTextEdit()
-        self.log.setMaximumBlockCount(2000)
-        self.log.setMinimumHeight(120)
-        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.log.setReadOnly(True)
-        self.log.setPlaceholderText("处理日志会显示在这里")
-        layout.addWidget(self.log, 1)
-
-        # 信号
+        self.txt_input.setPlaceholderText("拖入视频或点击右侧按钮选择")
+        self.btn_browse_in = button("选择视频", "add", "add")
+        self.lbl_info = label("添加视频后可查看尺寸、编码、时长和帧率。", "info", True)
+        self.preview = label("")
+        self.preview.setFixedSize(134, 78)
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setPixmap(theme.icon("tray", "LINK", 43).pixmap(43, 43))
+        meta = QWidget()
+        inner = layout(meta)
+        inner.addWidget(row((self.txt_input, 1), self.btn_browse_in))
+        inner.addWidget(self.lbl_info)
+        box.addWidget(heading("源视频", None))
+        box.addWidget(card(row(self.preview, (meta, 1), height=118, gap=18)))
+        box.addSpacing(7)
+        self.cmb_format = combo(["同源格式", "MP4", "MKV", "AVI", "TS"])
+        self.cmb_codec = combo(CODEC_LABELS)
+        self.cmb_speed = speeds(self.config)
+        self.cmb_size = combo(["500 MB", "1 GB", "2 GB", "自定义"], 1)
+        self.lbl_custom = label("自定义大小", "normal")
+        self.txt_custom = spin(10, 99999, 1024, " MB")
+        self.custom_row = field(self.lbl_custom, self.txt_custom)
+        self.custom_row.hide()
+        self.spn_audio = spin(32, 512, 128, " kbps")
+        self.hw = Switch("硬件加速")
+        self.hw.clicked.connect(lambda: setattr(self, "_hw_changed", True))
+        self.sync_defaults()
+        box.addWidget(heading("压缩设置", None, label("本次任务的设置")))
+        left = card(field("目标大小", self.cmb_size), field("封装格式", self.cmb_format),
+                    self.custom_row)
+        right = card(field("视频编码", self.cmb_codec), field("音频码率", self.spn_audio))
+        box.addWidget(row((left, 1), (right, 1), gap=18))
+        box.addSpacing(7)
+        box.addWidget(heading("输出设置", None))
+        box.addWidget(card(output_row(self), row("硬件加速", self.hw, None,
+                                                  "编码速度", self.cmb_speed, height=62)))
+        box.addStretch()
+        self.btn_compress = button("开始压缩", "play", "primary")
+        finish_page(self, self.btn_compress, "正在压缩视频")
         self.btn_browse_in.clicked.connect(self._browse_input)
-        self.btn_browse_out.clicked.connect(self._browse_output)
         self.btn_compress.clicked.connect(self._start_compress)
         self.btn_cancel.clicked.connect(self._cancel_task)
         self.cmb_size.currentTextChanged.connect(self._on_size_changed)
         self.txt_input.textChanged.connect(self._on_input_changed)
         self.txt_input.file_dropped.connect(self._on_file_dropped)
         self.cmb_format.currentTextChanged.connect(self._update_output_ext)
-        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        hug_cards(content)
-        _fix_input_heights(content)
-
-        # 内容装入滚动区域，窗口不够高时可滚动，不再挤压重叠
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
 
     def _on_size_changed(self, text):
-        is_custom = text == "自定义"
-        self.lbl_custom.setVisible(is_custom)
-        self.txt_custom.setVisible(is_custom)
+        self.custom_row.setVisible(text == "自定义")
 
     def _on_file_dropped(self, path):
         self.txt_input.setText(path)
@@ -209,16 +113,43 @@ class CompressTab(BaseTaskTab):
 
     def _on_input_changed(self):
         path = self.txt_input.text().strip()
-        if path and os.path.exists(path):
+        self.file_info = None
+        self._resume = False
+        self.preview.setPixmap(theme.icon("tray", "LINK", 43).pixmap(43, 43))
+        if path and os.path.isfile(path):
             self._probe_file(path)
             self._update_output_path()
+        else:
+            self.lbl_info.setText("请选择有效的视频文件")
 
     def _probe_file(self, path):
-        ff = FFmpegWrapper(
-            self.config.get("ffmpeg_path", ""),
-            self.config.get("ffprobe_path", "")
-        )
-        info = ff.parse_probe(ff.probe(path))
+        from ui.widgets import _DurationWorker
+        self._pending_path = path
+        self.lbl_info.setText("正在读取媒体信息…")
+        if self._probes:
+            return
+        worker = _DurationWorker(self.config.get("ffmpeg_path", ""),
+                                 self.config.get("ffprobe_path", ""), [path])
+        self._pending_path = ""
+        self._probes.append(worker)
+        worker.found.connect(self._show_probe)
+        worker.finished.connect(self._probe_done)
+        worker.start()
+
+    def _probe_done(self):
+        self._probes.clear()
+        if self._pending_path and self._pending_path == self.txt_input.text().strip():
+            self._probe_file(self._pending_path)
+
+    def _show_probe(self, path, info, image):
+        from PySide6.QtGui import QPixmap
+        if path != self.txt_input.text().strip() or self._pending_path:
+            return
+        if not image.isNull():
+            self.preview.setPixmap(QPixmap.fromImage(image).scaled(
+                self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if not os.path.isfile(path):
+            info = None
         if info:
             self.file_info = info
             size = os.path.getsize(path)
@@ -245,6 +176,12 @@ class CompressTab(BaseTaskTab):
             self.lbl_info.setProperty("tone", "")
         self.style().unpolish(self.lbl_info)
         self.style().polish(self.lbl_info)
+        if self._resume:
+            self._resume = False
+            if info:
+                self._start_compress()
+            else:
+                msg_warn(self, "文件不可用", "无法读取视频信息。")
 
     def _update_output_path(self):
         input_path = self.txt_input.text().strip()
@@ -285,7 +222,7 @@ class CompressTab(BaseTaskTab):
     def _get_codec_info(self):
         """(编码格式, 是否请求 NVENC)。硬件开关统一看设置页。"""
         return (codec_family_at(self.cmb_codec.currentIndex()),
-                bool(self.config.get("use_nvenc", True)))
+                self.hw.isChecked() if self._hw_changed else bool(self.config.get("use_nvenc", True)))
 
     def sync_speed(self, speed):
         self.cmb_speed.setCurrentIndex(speed_index(speed))
@@ -293,9 +230,15 @@ class CompressTab(BaseTaskTab):
     def sync_codec(self, codec):
         self.cmb_codec.setCurrentIndex(codec_family_index(codec))
 
+    def sync_defaults(self):
+        self._hw_changed = False
+        self.hw.setChecked(bool(self.config.get("use_nvenc", True)))
+        self.sync_codec(self.config.get("default_codec", "hevc"))
+        self.spn_audio.setValue(self.config.get("default_audio_bitrate", 128))
+
     def _start_compress(self):
         input_path = self.txt_input.text().strip()
-        if not input_path or not os.path.exists(input_path):
+        if not input_path or not os.path.isfile(input_path):
             msg_warn(self, "提示", "请选择有效的源文件")
             return
         output = self.txt_output.text().strip()
@@ -309,12 +252,16 @@ class CompressTab(BaseTaskTab):
             msg_warn(self, "提示", "未找到可用的 FFmpeg")
             return
 
-        if not self.file_info:
-            self._probe_file(input_path)
+        wrapper = FFmpegWrapper(ff_path, self.config.get("ffprobe_path", ""))
+        if not self.file_info or not wrapper.probe_is_cached(input_path):
+            self._resume = True
+            if not self._probes:
+                self._probe_file(input_path)
+            return
         if not self.file_info or self.file_info["duration"] <= 0:
             msg_warn(self, "提示", "无法读取文件信息")
             return
-        if (self.file_info.get("video") or {}).get("unreadable"):
+        if not self.file_info["video"]["present"] or self.file_info["video"]["unreadable"]:
             msg_warn(
                 self, "提示",
                 "该文件的视频流无法被 ffmpeg 识别，继续处理会丢失画面（只剩声音）：\n"
@@ -325,25 +272,24 @@ class CompressTab(BaseTaskTab):
             return
 
         target_mb = self._get_target_size_mb()
+        if same_file(input_path, output):
+            msg_warn(self, "提示", "输出文件不能与源文件相同")
+            return
+        if not confirm_output(self, output):
+            return
         src_size = os.path.getsize(input_path)
         target_bytes = target_mb * 1024 * 1024
         if src_size <= target_bytes:
-            same_path = os.path.normcase(os.path.abspath(input_path)) == \
-                os.path.normcase(os.path.abspath(output))
             src_ext = os.path.splitext(input_path)[1].lower()
             out_ext = os.path.splitext(output)[1].lower()
             size_txt = FFmpegWrapper.format_size(src_size)
-            if same_path:
-                msg_info(self, "提示",
-                         f"源文件已小于目标大小（{size_txt} ≤ {target_mb} MB），无需压缩")
-                return
             if src_ext == out_ext:
-                shutil.copy2(input_path, output)
-                msg_info(self, "提示",
-                         f"源文件已小于目标大小（{size_txt} ≤ {target_mb} MB），已直接复制到输出位置")
+                self.log.clear()
+                self.log.appendPlainText(f"源文件已小于目标大小（{size_txt} ≤ {target_mb} MB），正在复制")
+                self._run_worker([output], 0, copy_source=input_path)
                 return
             cmd = [ff_path, "-y", "-i", input_path, "-c", "copy",
-                   "-movflags", "+faststart", output]
+                   *mux_args(self.file_info["video"]["codec"], output), output]
             self.log.clear()
             self.log.appendPlainText(
                 f"源文件已小于目标大小（{size_txt} ≤ {target_mb} MB），仅封装复制")
@@ -357,10 +303,6 @@ class CompressTab(BaseTaskTab):
             self.config.get("ffmpeg_path", ""),
             self.config.get("ffprobe_path", "")
         )
-        nvenc_note = ""
-        if use_nvenc and not effective_use_nvenc(ff, True):
-            use_nvenc = False
-            nvenc_note = NVENC_FALLBACK_NOTE
         cmd, info = ff.build_compress_command(
             input_path, output, target_mb,
             self.file_info["duration"],
@@ -377,9 +319,6 @@ class CompressTab(BaseTaskTab):
                 return
 
         self.log.clear()
-        if nvenc_note:
-            self.log.appendPlainText(nvenc_note)
-            debug_log.write(nvenc_note)
         if info.get("audio_copy"):
             audio_note = "音频 copy"
         else:
@@ -396,10 +335,17 @@ class CompressTab(BaseTaskTab):
         self.log.appendPlainText("\n".join(lines))
         self._run_worker(cmd, self.file_info["duration"])
 
-    def _run_worker(self, cmd, duration):
+    def _run_worker(self, cmd, duration, copy_source=None):
         output = self.txt_output.text().strip()
         self.worker = FFmpegWorker(
             cmd, duration, outputs=[output] if output else None)
+        if copy_source:
+            self.worker.steps[0]["copy_source"] = copy_source
+        else:
+            self.worker.steps[0]["validation"] = dict(
+                ffprobe=self.config.get("ffprobe_path", ""), expected=duration,
+                has_audio=bool(self.file_info["audio"]["codec"]), segments=1)
+        self.worker.steps[0]["label"] = "复制源文件" if copy_source else ("正在压缩视频" if "-c:v" in cmd else "正在无损转封装")
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_signal.connect(self._on_finished)
