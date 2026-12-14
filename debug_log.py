@@ -54,6 +54,7 @@ def _emit(text):
     p = log_path()
     if not p:
         return
+    _rotate_if_needed()
     with open(p, "a", encoding="utf-8", errors="replace") as f:
         f.write(str(text) + "\n")
 
@@ -115,7 +116,6 @@ def write(text=""):
 def section(title):
     if not _enabled:
         return
-    _rotate_if_needed()
     write("")
     write("=" * 70)
     write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {title}")

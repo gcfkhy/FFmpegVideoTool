@@ -79,7 +79,9 @@ def test_watermark_worker_folds_logs_and_skips_progress(tmp_path):
     src = tmp_path / "in.mp4"
     src.write_bytes(b"x")
     temp = tmp_path / "out.mp4"
-    cmd = [sys.executable, "-c", script]
+    # 模拟与生产命令相同的输出契约，最后一个参数由 worker 换成暂存文件。
+    script += "from pathlib import Path; Path(sys.argv[1]).write_bytes(b'done')\n"
+    cmd = [sys.executable, "-c", script, str(temp)]
     worker = VideoWatermarkWorker([(str(src), str(temp), False, cmd, 10, [])])
     logs, file_pct = [], []
     worker.log.connect(logs.append)
@@ -90,7 +92,8 @@ def test_watermark_worker_folds_logs_and_skips_progress(tmp_path):
     assert logs.count("warn") == 1
     assert any("上一行重复 4999 次" in line for line in logs)
     assert progress not in logs
-    assert file_pct and file_pct[-1] == 50
+    assert 50 in file_pct and file_pct[-1] == 100
+    assert temp.read_bytes() == b"done"
     assert len(logs) < 10
 
 

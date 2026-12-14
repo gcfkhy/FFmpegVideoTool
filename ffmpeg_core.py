@@ -1,12 +1,14 @@
 import os
 import re
 import json
+import math
+import time
 import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime
 
 from PySide6.QtCore import QThread, Signal
@@ -14,6 +16,7 @@ from PySide6.QtCore import QThread, Signal
 import debug_log
 from app_log import logger
 from flv_hevc_fix import FlvFixError, convert_flv
+from paths import same_file, staged_output
 
 # Windows 下隐藏子进程的控制台窗口，避免黑框闪烁
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -122,11 +125,11 @@ def resolve_encoder(codec, use_nvenc):
     return "libx265" if hevc else "libx264"
 
 
-def effective_use_nvenc(ff, requested):
+def effective_use_nvenc(ff, requested, codec="hevc"):
     """用户打开 NVENC 时再看运行时是否真能用。不改已保存的配置。"""
     if not requested:
         return False
-    return bool(ff.probe_nvenc_runtime())
+    return bool(ff.probe_nvenc_runtime(resolve_encoder(codec, True)))
 
 
 def nvenc_status(ff):
@@ -229,9 +232,27 @@ def parse_rate(text):
             value = float(raw)
     except (TypeError, ValueError):
         return 0.0
-    if value <= 0 or value > 1000:
+    if not math.isfinite(value) or value <= 0 or value > 1000:
         return 0.0
     return value
+
+
+def _timestamp(value):
+    """部分容器及带预卷的音轨使用负起点。"""
+    try:
+        start = float(value)
+        return start if math.isfinite(start) else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _number(value, cast=float):
+    """ffprobe 对未知的时长、码率等字段可能返回 N/A。"""
+    try:
+        number = cast(value)
+        return number if math.isfinite(number) and number > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 # 平均码率可以很低，但 NVENC 的 VBV 比一帧还小时会一直堵在编码器里。
@@ -362,6 +383,13 @@ def hevc_mp4_tag_args(vcodec, output):
     return []
 
 
+def mux_args(vcodec, output):
+    args = hevc_mp4_tag_args(vcodec, output)
+    if os.path.splitext(output)[1].lower() in (".mp4", ".mov", ".m4v"):
+        args += ["-movflags", "+faststart"]
+    return args
+
+
 def escape_filter_path(path):
     """转义后可放进 ffmpeg 滤镜图的路径（Windows 盘符冒号、反斜杠）。"""
     p = os.path.abspath(path).replace("\\", "/")
@@ -447,7 +475,8 @@ def pick_majority(infos):
     if len(set(audio_present)) > 1:
         return None, 0
     key, count = Counter(keys).most_common(1)[0]
-    if count >= 2 and key[0] in COPYABLE_VCODECS:
+    # 对齐时只实现了 AAC 重编码，不能把它拼进 MP3 等其他音轨。
+    if count >= 2 and key[0] in COPYABLE_VCODECS and key[3] in ("", "aac"):
         return key, count
     return None, 0
 
@@ -466,19 +495,11 @@ class FileSorter:
     def extract_timestamp(cls, filepath):
         name = os.path.basename(filepath)
         for pattern in cls.TIMESTAMP_PATTERNS:
-            m = re.search(pattern, name)
-            if m:
-                groups = m.groups()
+            # 录制-房间号-日期-时间：八位房间号可能吃掉下一段日期的前六位。
+            # 零宽匹配允许从下一个数字段继续尝试。
+            for match in re.finditer(r"(?<!\d)(?=" + pattern + ")", name):
                 try:
-                    if len(groups) >= 6:
-                        return datetime(
-                            int(groups[0]), int(groups[1]), int(groups[2]),
-                            int(groups[3]), int(groups[4]), int(groups[5]),
-                        )
-                    elif len(groups) >= 3:
-                        return datetime(
-                            int(groups[0]), int(groups[1]), int(groups[2])
-                        )
+                    return datetime(*map(int, match.groups()))
                 except ValueError:
                     continue
         try:
@@ -518,14 +539,15 @@ class FFmpegWrapper:
         cmd = [
             self.ffprobe, "-v", "error",
             "-show_entries",
-            "format=duration,bit_rate:"
-            "stream=codec_name,codec_type,profile,level,pix_fmt,"
+            "format=format_name,duration,bit_rate:"
+            "stream=codec_name,codec_type,profile,level,pix_fmt,time_base,start_time,duration,extradata_hash,"
             "width,height,r_frame_rate,avg_frame_rate,sample_rate,channels,bit_rate",
+            "-show_data_hash", "sha256",
             "-of", "json", filepath,
         ]
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=30,
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                 creationflags=NO_WINDOW,
             )
             if result.returncode == 0:
@@ -548,19 +570,24 @@ class FFmpegWrapper:
         streams = info.get("streams", [])
         v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
         a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
-        duration = float(fmt.get("duration", 0) or 0)
+        duration = _number(fmt.get("duration"))
         present = v_stream is not None
         codec = (v_stream.get("codec_name") or "") if v_stream else ""
         if not isinstance(codec, str):
             codec = str(codec)
-        width = int(v_stream.get("width", 0) or 0) if v_stream else 0
-        height = int(v_stream.get("height", 0) or 0) if v_stream else 0
+        width = _number((v_stream or {}).get("width"), int)
+        height = _number((v_stream or {}).get("height"), int)
         # codec id 12 这类非标准 FLV：流在，但编码名为空、宽高为 0，ffmpeg 拷贝时会丢掉画面
         unreadable = present and (not codec.strip() or width == 0 or height == 0)
         return {
             "duration": duration,
-            "bit_rate": int(fmt.get("bit_rate", 0) or 0),
+            "bit_rate": _number(fmt.get("bit_rate"), int),
+            "format": fmt.get("format_name", ""),
+            "layout": tuple((s.get("codec_type"), s.get("time_base")) for s in streams),
             "video": {
+                "duration": _number((v_stream or {}).get("duration")),
+                "start": _timestamp((v_stream or {}).get("start_time")),
+                "extradata_hash": (v_stream or {}).get("extradata_hash"),
                 "present": present,
                 "unreadable": unreadable,
                 "codec": codec,
@@ -572,16 +599,20 @@ class FFmpegWrapper:
                 "pix_fmt": v_stream.get("pix_fmt", "") if v_stream else "",
             },
             "audio": {
+                "duration": _number((a_stream or {}).get("duration")),
+                "start": _timestamp((a_stream or {}).get("start_time")),
                 "codec": a_stream.get("codec_name", "") if a_stream else "",
-                "sample_rate": int(a_stream.get("sample_rate", 0) or 0) if a_stream else 0,
-                "channels": int(a_stream.get("channels", 0) or 0) if a_stream else 0,
-                "bit_rate": int(a_stream.get("bit_rate", 0) or 0) if a_stream else 0,
+                "sample_rate": _number((a_stream or {}).get("sample_rate"), int),
+                "channels": _number((a_stream or {}).get("channels"), int),
+                "bit_rate": _number((a_stream or {}).get("bit_rate"), int),
             },
         }
 
     def check_compatibility(self, filepaths):
         infos = []
         for f in filepaths:
+            if QThread.currentThread().isInterruptionRequested():
+                return False, "已取消", []
             info = self.parse_probe(self.probe(f))
             if info:
                 infos.append((f, info))
@@ -589,11 +620,25 @@ class FFmpegWrapper:
                 return False, f"无法探测文件: {os.path.basename(f)}", []
         if len(infos) < 2:
             return True, "", infos
+        for filepath, info in infos:
+            if not info["video"]["present"]:
+                return False, f"未找到视频流: {os.path.basename(filepath)}", []
+            if info["video"]["unreadable"]:
+                return False, "有无法识别的视频流，开始时将检查封装", infos
         first_key = profile_key(infos[0][1])
         for filepath, info in infos[1:]:
             if profile_key(info) != first_key:
                 return False, "文件编码参数不一致，需要重编码合并", infos
+        if first_key[0] == "hevc" and len({info["video"]["extradata_hash"] for _, info in infos}) > 1:
+            return False, "HEVC 解码参数不同，需要重编码合并", infos
+        if self._needs_remux(infos):
+            return True, "时间基或封装不同，将先无损对齐再合并", infos
         return True, "所有文件编码一致，可无损合并", infos
+
+    @staticmethod
+    def _needs_remux(infos):
+        # concat demuxer 按流序号读取，直接沿用第一段的 time_base。
+        return len({(info.get("format"), info.get("layout")) for _, info in infos}) > 1
 
     def find_unreadable_video(self, infos):
         """视频流存在但 ffmpeg 读不出编码或分辨率的文件。"""
@@ -612,21 +657,24 @@ class FFmpegWrapper:
         list_file = tempfile.NamedTemporaryFile(
             mode="w", suffix=".txt", delete=False, encoding="utf-8"
         )
-        for f in filepaths:
-            # FlvFixWorker 的临时名（000_原文件名.flv）也会走到这里
-            safe = escape_concat_path(f)
-            list_file.write(f"file '{safe}'\n")
-        list_file.close()
+        try:
+            with list_file:
+                for f in filepaths:
+                    safe = escape_concat_path(os.path.abspath(f))
+                    list_file.write(f"file '{safe}'\n")
+        except Exception:
+            os.unlink(list_file.name)
+            raise
         return list_file.name
 
     def _concat_copy_cmd(self, filepaths, output, vcodec=None):
         list_file = self._write_concat_list(filepaths)
         cmd = [
             self.ffmpeg, "-y", "-f", "concat", "-safe", "0",
-            "-i", list_file, "-c", "copy",
+            "-i", list_file, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
         ]
-        cmd.extend(hevc_mp4_tag_args(vcodec, output))
-        cmd.extend(["-movflags", "+faststart", output])
+        cmd.extend(mux_args(vcodec, output))
+        cmd.append(output)
         return cmd, list_file
 
     def _transcode_to_profile_cmd(self, input_path, output_path, info, majority,
@@ -662,7 +710,9 @@ class FFmpegWrapper:
         if need_v:
             cmd.extend(hwaccel_prefix(
                 step_nvenc, keep_on_gpu=keep_on_gpu, vcodec=v.get("codec")))
-        cmd.extend(["-i", input_path])
+        cmd.extend(["-i", input_path, "-map", "0:v:0"])
+        if maj_acodec:
+            cmd.extend(["-map", "0:a:0"])
         if need_v and (int(v.get("width") or 0) != maj_w or int(v.get("height") or 0) != maj_h):
             cmd.extend([
                 "-vf",
@@ -670,12 +720,15 @@ class FFmpegWrapper:
                 f"pad={maj_w}:{maj_h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
             ])
         if need_v:
+            cmd.extend(["-fps_mode", "vfr"])
             cmd.extend(video_encode_args(maj_codec, step_nvenc, speed))
             if file_pix != maj_pix and maj_pix:
                 cmd.extend(["-pix_fmt", maj_pix])
         else:
             cmd.extend(["-c:v", "copy"])
         cmd.extend(hevc_mp4_tag_args(maj_codec, output_path))
+        if output_path.lower().endswith(".mp4"):
+            cmd.extend(["-video_track_timescale", "90000"])
         if maj_acodec:
             if need_a:
                 cmd.extend(["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"])
@@ -699,105 +752,141 @@ class FFmpegWrapper:
         n = len(filepaths)
         tw = max(info["video"]["width"] for _, info in infos) or 1920
         th = max(info["video"]["height"] for _, info in infos) or 1080
-        has_audio = all((info["audio"].get("codec") or "") for _, info in infos)
+        tw += tw % 2
+        th += th % 2
+        has_audio = any(info["audio"].get("codec") for _, info in infos)
         parts = []
         maps = []
-        for i in range(n):
+        for i, (_, info) in enumerate(infos):
+            # 使用同一时间原点。音频先到时保持原声，用首帧填补视频起点；
+            # 视频先到时在音频开头补相应数量的静音样本。
+            audio = info["audio"]
+            offset = (audio.get("start", 0) - info["video"].get("start", 0)
+                      if audio.get("codec") else 0)
+            if abs(offset) > max(10, info.get("duration", 0)):
+                raise ValueError(f"第 {i+1} 段音视频起点异常，请检查时间戳")
+            pad = f"tpad=start_duration={-offset:.6f}:start_mode=clone," if offset < 0 else ""
             parts.append(
-                f"[{i}:v:0]scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                f"[{i}:v:0]setpts=PTS-STARTPTS,{pad}scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                 f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}]"
             )
             maps.append(f"[v{i}]")
             if has_audio:
-                maps.append(f"[{i}:a:0]")
-        if has_audio:
-            fc = ";".join(parts) + ";" + "".join(maps) + f"concat=n={n}:v=1:a=1[v][a]"
-        else:
-            fc = ";".join(parts) + ";" + "".join(maps) + f"concat=n={n}:v=1:a=0[v]"
-        cmd.extend(["-filter_complex", fc, "-map", "[v]"])
+                if info["audio"].get("codec"):
+                    delay = f",adelay={round(offset * 1000)}:all=1" if offset > 0 else ""
+                    parts.append(f"[{i}:a:0]asetpts=PTS-STARTPTS,"
+                                 f"aresample=48000:async=1:first_pts=0{delay}[a{i}]")
+                else:
+                    if not info["duration"]:
+                        raise ValueError("缺少音轨的片段时长未知，无法补静音")
+                    parts.append(f"anullsrc=r=48000:cl=stereo:d={info['duration']}[a{i}]")
+                maps.append(f"[a{i}]")
+        out_labels = "[v][a]" if has_audio else "[v]"
+        parts.append("".join(maps) + f"concat=n={n}:v=1:a={int(has_audio)}{out_labels}")
+        cmd.extend(["-filter_complex", ";".join(parts), "-map", "[v]", "-fps_mode", "vfr"])
         if has_audio:
             cmd.extend(["-map", "[a]"])
         cmd.extend(video_encode_args(codec, use_nvenc, speed))
         encoder = resolve_encoder(codec, use_nvenc)
         if any(h264_output_needs_8bit(encoder, info["video"].get("pix_fmt")) for _, info in infos):
             cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
-        cmd.extend(hevc_mp4_tag_args(encoder, output))
         if has_audio:
             cmd.extend(["-c:a", "aac", "-b:a", f"{int(audio_bitrate)}k"])
-        cmd.extend(["-movflags", "+faststart", output])
+        cmd.extend(mux_args(codec, output))
+        cmd.append(output)
         return cmd
 
     def build_merge_plan(self, filepaths, output, infos, re_encode=False,
                          codec="hevc_nvenc", use_nvenc=True, audio_bitrate=128,
-                         speed="balanced"):
-        """返回 {steps, cleanup, total_duration}。steps 供 FFmpegWorker 顺序执行。"""
-        total_duration = sum(info["duration"] for _, info in infos) if infos else 0
+                         speed="balanced", allow_fallback=False):
+        """先统一流布局和时间基，再将可复制的片段无损拼接。"""
+        if len(filepaths) < 2 or list(filepaths) != [p for p, _ in infos]:
+            raise ValueError("文件列表与探测结果不匹配")
+        if any(same_file(path, output) for path in filepaths):
+            raise ValueError("输出文件不能与任一源文件相同")
+        keys = {profile_key(info) for _, info in infos}
+        if any(not k[0] or not k[1] or not k[2] for k in keys):
+            raise ValueError("输入缺少可读视频流")
+        first = profile_key(infos[0][1])
+        hevc_changes = first[0] == "hevc" and len({
+            info["video"].get("extradata_hash") for _, info in infos
+        }) > 1
+        if not re_encode and (len(keys) > 1 or hevc_changes):
+            raise ValueError("编码参数不一致，请启用重编码合并")
+
+        total = sum(info["duration"] for _, info in infos)
+        majority, _ = pick_majority(infos) if re_encode else (first, len(infos))
+        # 只有音频不同且都有音轨时保留视频码流，统一到 AAC。
+        if (not majority and first[0] == "h264" and all(k[3] for k in keys)
+                and len({(k[:3], k[6]) for k in keys}) == 1):
+            majority = next((key for _, meta in infos if (key := profile_key(meta))[3] == "aac"), None)
+            if not majority:
+                majority = (*first[:3], "aac", 48000, max(k[5] for k in keys), first[6])
+        # HEVC 的不同参数集不能依赖 MP4 concat 自动插入。
+        if re_encode and majority and majority[0] == "hevc" and (hevc_changes or len(keys) > 1):
+            majority = None
+        steps = []
         cleanup = []
-
-        if not re_encode:
-            first_vcodec = infos[0][1]["video"].get("codec") if infos else None
-            cmd, list_file = self._concat_copy_cmd(
-                filepaths, output, vcodec=first_vcodec)
+        if not majority:
+            cmd = self._concat_filter_cmd(
+                filepaths, infos, output, codec, use_nvenc, speed, audio_bitrate)
+            steps.append(dict(cmd=cmd, duration=total, label="重编码合并", weight=max(total, 0.1)))
+        else:
+            align = len(keys) > 1 or self._needs_remux(infos)
+            concat_inputs = list(filepaths)
+            work_dir = None
+            try:
+                if align:
+                    # 即使只转码一段，也要让其余片段使用相同的封装、流序与时间基。
+                    # MP4 视频固定 90 kHz，AAC 跟随采样率。其他编码使用 MKV。
+                    ext = (".mp4" if majority[0] in COPYABLE_VCODECS and
+                           majority[3] in ("", "aac") else ".mkv")
+                    out_dir = os.path.dirname(os.path.abspath(output))
+                    os.makedirs(out_dir, exist_ok=True)
+                    work_dir = tempfile.mkdtemp(prefix=".mediakit_merge_", dir=out_dir)
+                    cleanup.append(work_dir)
+                    for i, (path, info) in enumerate(infos):
+                        part = os.path.join(work_dir, f"part_{i:03d}{ext}")
+                        copy = profile_key(info) == majority
+                        cmd = self._transcode_to_profile_cmd(
+                            path, part, info, majority, use_nvenc, speed, audio_bitrate)
+                        label = "无损对齐" if copy else "转码对齐"
+                        steps.append(dict(cmd=cmd, duration=info["duration"],
+                                          label=f"{label} {os.path.basename(path)}",
+                                          weight=max(info["duration"] * (0.01 if copy else 1), 0.1)))
+                        concat_inputs[i] = part
+                cmd, list_file = self._concat_copy_cmd(concat_inputs, output, majority[0])
+            except Exception:
+                if work_dir:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                raise
             cleanup.append(list_file)
-            return {
-                "steps": [{
-                    "cmd": cmd,
-                    "duration": total_duration,
-                    "label": "无损合并",
-                    "weight": max(total_duration, 0.1),
-                }],
-                "cleanup": cleanup,
-                "total_duration": total_duration,
-            }
-
-        majority, count = pick_majority(infos)
-        if majority:
-            work_dir = tempfile.mkdtemp(prefix="mediakit_merge_")
-            cleanup.append(work_dir)
-            ext = os.path.splitext(output)[1] or ".mp4"
-            concat_inputs = []
-            steps = []
-            for i, (path, info) in enumerate(infos):
-                if profile_key(info) == majority:
-                    concat_inputs.append(path)
-                    continue
-                part = os.path.join(work_dir, f"part_{i:03d}{ext}")
-                cmd = self._transcode_to_profile_cmd(
-                    path, part, info, majority, use_nvenc, speed, audio_bitrate)
-                steps.append({
-                    "cmd": cmd,
-                    "duration": info["duration"],
-                    "label": f"转码对齐 {os.path.basename(path)}",
-                    "weight": max(info["duration"], 0.1),
-                })
-                concat_inputs.append(part)
-            concat_cmd, list_file = self._concat_copy_cmd(
-                concat_inputs, output, vcodec=majority[0])
-            cleanup.append(list_file)
-            steps.append({
-                "cmd": concat_cmd,
-                "duration": total_duration,
-                "label": f"无损拼接（{count}/{len(infos)} 个文件已对齐，其余已转码）",
-                "weight": max(1.0, total_duration * 0.02),
-            })
-            return {
-                "steps": steps,
-                "cleanup": cleanup,
-                "total_duration": total_duration,
-            }
-
-        cmd = self._concat_filter_cmd(
-            filepaths, infos, output, codec, use_nvenc, speed, audio_bitrate)
-        return {
-            "steps": [{
-                "cmd": cmd,
-                "duration": total_duration,
-                "label": "重编码合并",
-                "weight": max(total_duration, 0.1),
-            }],
-            "cleanup": cleanup,
-            "total_duration": total_duration,
+            steps.append(dict(cmd=cmd, duration=total, label="无损拼接",
+                              weight=max(1.0, total * 0.02)))
+        steps[-1]["validation"] = {
+            "ffprobe": self.ffprobe,
+            "expected": total if all(info["duration"] for _, info in infos) else 0,
+            "has_audio": any(key[3] for key in keys),
+            "segments": len(infos),
         }
+        # 核对片头、片尾和接缝附近，超长列表均匀抽取八处接缝。
+        ends = []
+        elapsed = 0.0
+        for _, info in infos[:-1]:
+            elapsed += info["duration"]
+            ends.append(elapsed)
+        if len(ends) > 8:
+            ends = [ends[round(i * (len(ends) - 1) / 7)] for i in range(8)]
+        steps[-1]["decode_points"] = sorted({0.0, max(0, total - 3),
+                                             *(max(0, t - 1.5) for t in ends)})
+        if (majority and len(steps) > 1 and majority[3] == "aac"
+                and all(path.lower().endswith(".mp4") for path in concat_inputs)):
+            steps[-1]["edges"] = list(zip(concat_inputs, (x["duration"] for _, x in infos)))
+        if majority and (re_encode or allow_fallback):
+            # 只在用户允许、且快速路径因媒体兼容性失败时，执行一次独立滤镜合并。
+            steps[-1]["filter_retry"] = lambda: self._concat_filter_cmd(
+                filepaths, infos, output, codec, use_nvenc, speed, audio_bitrate)
+        return {"steps": steps, "cleanup": cleanup, "total_duration": total}
 
     def build_compress_command(self, input_path, output, target_size_mb, duration,
                                 codec="hevc_nvenc", use_nvenc=True, audio_bitrate=128,
@@ -825,14 +914,14 @@ class FFmpegWrapper:
         ])
         if to_8bit:
             cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
-        cmd.extend(hevc_mp4_tag_args(codec, output))
         audio_codec = ((audio_info or {}).get("codec") or "").lower()
         cmd.extend(audio_encode_args(
             audio_info,
             plan["audio_bitrate"] or audio_bitrate,
             force_reencode=bool(audio_codec) and not plan["audio_copy"],
         ))
-        cmd.extend(["-movflags", "+faststart", output])
+        cmd.extend(mux_args(codec, output))
+        cmd.append(output)
         return cmd, {
             "video_bitrate": plan["video_bitrate"],
             "audio_bitrate": plan["audio_bitrate"],
@@ -913,8 +1002,16 @@ class CompatCheckWorker(QThread):
         self.filepaths = list(filepaths)
         self.seq = int(seq)
 
+    def cancel(self):
+        self.requestInterruption()
+
     def run(self):
-        ok, msg, infos = self.wrapper.check_compatibility(self.filepaths)
+        try:
+            ok, msg, infos = self.wrapper.check_compatibility(self.filepaths)
+        except Exception as exc:
+            ok, msg, infos = False, f"检测失败，{exc}", []
+        if self.isInterruptionRequested():
+            ok, msg, infos = False, "已取消", []
         self.result_ready.emit(self.seq, bool(ok), msg or "", infos)
 
 
@@ -933,10 +1030,128 @@ class NvencProbeWorker(QThread):
         self.result_ready.emit(text, name)
 
 
+def validate_media_output(path, ffprobe, expected, has_audio, segments):
+    """发布前独立校验，关闭诊断日志也不能绕过。"""
+    ff = FFmpegWrapper("", ffprobe)
+    info = ff.parse_probe(ff.probe(path))
+    if not info or not info["video"]["present"] or info["video"]["unreadable"]:
+        raise ValueError("输出缺少可读视频流")
+    if has_audio and not info["audio"]["codec"]:
+        raise ValueError("输出缺少音轨")
+    if expected:
+        # 允许封装舍入、AAC 延迟和片段接缝的少量偏差。
+        tolerance = max(0.75, 0.15 * segments, min(5, expected * 0.002))
+        for name, duration in (("文件", info["duration"]), ("视频", info["video"]["duration"]),
+                               ("音频", info["audio"]["duration"])):
+            if duration and abs(duration - expected) > tolerance:
+                raise ValueError(f"输出{name}时长异常，预计 {expected:.2f} 秒，"
+                                 f"实际 {duration:.2f} 秒。请检查源文件时间戳。")
+        if not info["duration"] and not info["video"]["duration"]:
+            raise ValueError("无法确认输出时长")
+    return info["duration"]
+
+
+_DTS_WARNING = re.compile(r"non[- ]?monoton(?:ic|ous).*?dts", re.I)
+
+
+def _edge_times(probe, path, duration):
+    """只读中间 MP4 首尾包，单位为秒。片段起点以 concat 采用的容器起点为准。"""
+    entries = "format=start_time,duration:packet=stream_index,pts_time,dts_time,duration_time"
+    cmd = [probe, "-v", "error", "-read_intervals",
+           f"%+#128,{max(0, duration - 3):.6f}%+#2048",
+           "-show_entries", entries, "-of", "json", path]
+    proc = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW, timeout=10, check=True)
+    data = json.loads(proc.stdout)
+    start = float(data["format"]["start_time"])
+    length = float(data["format"]["duration"])
+    video = [pkt for pkt in data["packets"] if pkt["stream_index"] == 0]
+    audio = [pkt for pkt in data["packets"] if pkt["stream_index"] == 1]
+    pts = [float(pkt["pts_time"]) - start for pkt in video]
+    dts = [float(pkt["dts_time"]) - start for pkt in video]
+    samples = [float(pkt["dts_time"]) - start for pkt in audio]
+    end = max(samples) + float(audio[-1]["duration_time"])
+    # 超长 GOP 或异常时间线可能没读到结尾，此时使用 FFmpeg 默认时长。
+    if not all(math.isfinite(v) and abs(v - length) < .5 for v in (end, max(pts), max(dts))):
+        raise ValueError("无法确定完整的片段边界")
+    return min(samples), end, min(pts), max(pts), min(dts), max(dts), length
+
+
+def _align_joins(step, cancelled):
+    """消除容器尾部填充音频间隙，同时给 B 帧重排保留必要空间。"""
+    edges = []
+    for path, duration in step["edges"]:
+        if cancelled():
+            raise RuntimeError("已取消")
+        try:
+            edges.append(_edge_times(step["validation"]["ffprobe"], path, duration))
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+            return []
+    changes = []
+    rows = []
+    for i, (path, _) in enumerate(step["edges"]):
+        rows.append(f"file '{escape_concat_path(os.path.abspath(path))}'\n")
+        if i+1 == len(edges):
+            break
+        prev, nxt = edges[i], edges[i+1]
+        # 严格递增，至少保留一毫秒视频间隔，音轨绝不重叠。
+        span = max(prev[1] - nxt[0], prev[3] - nxt[2] + .001, prev[5] - nxt[4] + .001)
+        if 0 < span <= prev[6] and .001 < prev[6] - span < .5:
+            rows.append(f"duration {span:.6f}\n")
+            changes.append((i+1, prev[6] - span))
+    if changes:
+        cmd = step["cmd"]
+        with open(cmd[cmd.index("-i")+1], "w", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(rows)
+    return changes
+
+
+class MediaMismatch(RuntimeError):
+    """允许用独立解码的滤镜路径重试的时间线或封装问题。"""
+
+
+_HW_ERROR = re.compile(
+    r"cannot (?:load (?:nv|cu)|init (?:cuda|encoder))|no (?:nvenc|capable|cuda)|"
+    r"(?:nvenc|cuda|cuvid|nvencapi).*?(?:error|failed|unsupported|not supported|unavailable)|"
+    r"openencodesessionex failed|driver does not support|device setup failed|"
+    r"failed setup for format cuda|unknown encoder .(?:hevc|h264)_nvenc|"
+    r"no device available for decoder|initializeencoder failed", re.I)
+_MEDIA_ERROR = re.compile(
+    r"时间戳持续倒退|invalid dts|non[- ]monoton|invalid nal unit|"
+    r"codec .* not currently supported in container|could not find tag for codec|"
+    r"dimensions not set|error parsing aac|invalid data found when processing input", re.I)
+_IO_ERROR = re.compile(r"no space left|permission denied|access is denied|disk full|"
+                       r"input/output error|no such file|read-only file system", re.I)
+_PROGRESS_KEYS = re.compile(
+    r"^(?:frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time(?:_us|_ms)?|"
+    r"dup_frames|drop_frames|speed|progress)=(.*)$")
+
+
+def software_command(cmd):
+    """保留滤镜、流选择、码率与容器参数，移除所有输入的 CUDA 选项。"""
+    if not any(v in cmd for v in ("h264_nvenc", "hevc_nvenc")):
+        return None
+    presets = {value: SOFT_PRESETS[key] for key, value in NVENC_PRESETS.items()}
+    result = []
+    it = iter(cmd)
+    for arg in it:
+        if arg in ("-hwaccel", "-hwaccel_output_format", "-extra_hw_frames", "-tune", "-rc"):
+            next(it)
+        elif arg == "-preset":
+            preset = next(it)
+            result.extend([arg, presets.get(preset, preset)])
+        elif arg == "-c:v":
+            result.extend([arg, resolve_encoder(next(it), False)])
+        else:
+            result.append(arg)
+    return result
+
+
 class FFmpegWorker(QThread):
     """在后台线程运行 FFmpeg，支持单命令或多步骤任务。"""
 
     progress = Signal(int)
+    # 当前步骤、实时倍速、预计剩余秒数，负值表示估算中。
+    metrics = Signal(str, float, float)
     log = Signal(str)
     finished_signal = Signal(bool, str)
 
@@ -956,7 +1171,8 @@ class FFmpegWorker(QThread):
         if temp_file:
             self.cleanup.append(temp_file)
         self.outputs = [p for p in (outputs or []) if p]
-        self._t0 = None
+        self._last_pct = -1
+        self._base_pct = 0
         self._cancelled = False
         self._process = None
         # 诊断日志：由调用方（合并页签）开启，None 表示不记录
@@ -964,8 +1180,9 @@ class FFmpegWorker(QThread):
         self.debug_ffprobe = None
         self.debug_output = None
         self.debug_decode_test = True
+        self.output_duration = 0
 
-    def _debug_post_check(self):
+    def _debug_post_check(self, staged):
         """全部步骤成功后：记录中间文件与输出文件的流信息，并做解码测试。"""
         if not self.debug_ffmpeg:
             return
@@ -975,9 +1192,42 @@ class FFmpegWorker(QThread):
                 if os.path.basename(p).startswith("part_"):
                     debug_log.log_probe(self.debug_ffprobe, p, "中间转码文件")
         if self.debug_output:
-            debug_log.log_probe(self.debug_ffprobe, self.debug_output, "最终输出")
-            if self.debug_decode_test:
-                debug_log.log_decode_test(self.debug_ffmpeg, self.debug_output)
+            debug_log.log_probe(self.debug_ffprobe, staged or self.debug_output, "最终输出")
+
+    def _check_samples(self, step, path):
+        """正式发布前抽查，独立于诊断日志开关，支持立即取消。"""
+        points = step["decode_points"]
+        for i, start in enumerate(points, 1):
+            if self._cancelled:
+                raise RuntimeError("已取消")
+            self.metrics.emit(f"音画解码抽查  {i}/{len(points)}", 0, -1)
+            cmd = [step["cmd"][0], "-nostdin", "-v", "error", "-xerror", "-ss",
+                   f"{start:.6f}", "-i", path, "-t", "3", "-map", "0:v:0", "-map",
+                   "0:a:0?", "-fps_mode", "passthrough", "-f", "null", "-"]
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, creationflags=NO_WINDOW) as proc:
+                self._process = proc
+                try:
+                    if self._cancelled:
+                        proc.kill()
+                    _, err = proc.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise RuntimeError(f"{start:.1f} 秒处的解码抽查超时")
+                finally:
+                    self._process = None
+            if self._cancelled:
+                raise RuntimeError("已取消")
+            self.log.emit(f"解码抽查 {start:.3f}s，返回码 {proc.returncode}")
+            if self.debug_ffmpeg:
+                debug_log.write(f"解码抽查 {start:.3f}s，返回码 {proc.returncode}")
+            if proc.returncode:
+                detail = err.decode("utf-8", "replace")[-400:].strip()
+                error = f"成片在 {start:.1f} 秒附近解码失败。{detail}"
+                if _IO_ERROR.search(detail):
+                    raise RuntimeError(error)
+                raise MediaMismatch(error)
 
     def cancel(self):
         self._cancelled = True
@@ -987,79 +1237,150 @@ class FFmpegWorker(QThread):
             except Exception:
                 logger.debug("结束 ffmpeg 进程失败", exc_info=True)
 
+    def _report_progress(self, fraction):
+        # 失败重试只使用剩余进度区间，避免回退；验证之前保留最后几个百分点。
+        limit = 94 if self.steps[-1].get("filter_retry") else 99
+        scale = 94 if limit == 94 else 100
+        pct = min(self._base_pct + int(fraction * (scale - self._base_pct)), limit)
+        if pct > self._last_pct:
+            self._last_pct = pct
+            self.progress.emit(pct)
+
     def run(self):
-        self._t0 = time.time()
+        success, msg = self.execute()
+        self.finished_signal.emit(success, msg)
+
+    def execute(self):
+        """由本线程或批量水印线程同步调用，结果信号在文件清理后发送。"""
         success = False
         try:
-            total_weight = sum(max(step.get("weight") or 0, 0.1) for step in self.steps)
-            done_weight = 0.0
-            n = len(self.steps)
-            for i, step in enumerate(self.steps):
-                if self._cancelled:
-                    self.finished_signal.emit(False, "已取消")
-                    return
-                label = step.get("label") or ""
-                if n > 1:
-                    self.log.emit(f"[{i + 1}/{n}] {label}".strip())
-                ok, msg = self._run_one(step, done_weight, total_weight)
-                if self._cancelled:
-                    self.finished_signal.emit(False, "已取消")
-                    return
-                if not ok:
-                    self.finished_signal.emit(False, msg)
-                    return
-                done_weight += max(step.get("weight") or 0, 0.1)
-            if self.debug_ffmpeg:
-                debug_log.write("所有步骤执行成功")
+            output = self.outputs[0] if self.outputs else None
+            last = self.steps[-1]
+            if output and (len(self.outputs) != 1 or last["cmd"][-1] != output):
+                raise ValueError("任务的最终输出路径不匹配")
+            with staged_output(output) if output else nullcontext() as staged:
+                if self.debug_ffmpeg:
+                    debug_log.log_environment(self.debug_ffmpeg, self.debug_ffprobe)
                 try:
-                    self._debug_post_check()
-                except Exception as e:
-                    debug_log.write(f"后检查异常: {e}")
-            self.progress.emit(100)
-            success = True
-            self.finished_signal.emit(True, "完成")
-        except Exception as e:
+                    self._execute(staged)
+                except MediaMismatch as exc:
+                    retry = last.get("filter_retry")
+                    if self._cancelled or not retry:
+                        raise
+                    self.log.emit(f"快速合并未通过检查，改用完整重编码。{exc}")
+                    self._base_pct = max(0, self._last_pct)
+                    self.steps = [dict(last, cmd=retry(), label="完整重编码", weight=1, edges=None,
+                                       filter_retry=None)]
+                    self._execute(staged)
+                if self._cancelled:
+                    raise RuntimeError("已取消")
+            success, msg = True, "完成"
+        except Exception as exc:
+            msg = "已取消" if self._cancelled else str(exc)
             if self.debug_ffmpeg:
-                import traceback
-                debug_log.write("Worker 异常:\n" + traceback.format_exc())
-            self.finished_signal.emit(False, str(e))
+                debug_log.write(f"任务中止: {msg}")
         finally:
-            if not success:
-                self._discard_incomplete_outputs()
             self._cleanup()
+        if success:
+            self.progress.emit(100)
+        return success, msg
 
-    def _discard_incomplete_outputs(self):
-        """删掉本次运行写出的半成品。更早的同名文件保留。"""
-        if self._t0 is None:
-            return
-        cutoff = self._t0 - 1
-        for path in self.outputs:
-            try:
-                if not path or not os.path.isfile(path):
-                    continue
-                if os.path.getmtime(path) < cutoff:
-                    continue
-                os.remove(path)
-                msg = f"已删除未完成的输出文件: {path}"
-                self.log.emit(msg)
-                debug_log.write(msg)
-            except Exception as e:
+    def _execute(self, staged):
+        total_weight = sum(max(step.get("weight") or 0, 0.1) for step in self.steps)
+        done_weight = 0.0
+        n = len(self.steps)
+        for i, step in enumerate(self.steps):
+            if self._cancelled:
+                raise RuntimeError("已取消")
+            if i == n - 1 and staged:
+                step = dict(step, cmd=[*step["cmd"][:-1], staged])
+            label = step.get("label")
+            self._stage = (f"{i + 1}/{n}  " if n > 1 else "") + (label or "正在处理视频")
+            self.metrics.emit(self._stage, 0, -1)
+            if label:
+                self.log.emit(f"[{i + 1}/{n}] {label}")
+            if step.get("edges"):
+                self.metrics.emit("检查片段接缝", 0, -1)
+                for idx, delta in _align_joins(step, lambda: self._cancelled):
+                    self.log.emit(f"第 {idx} 处接缝减少 {delta * 1000:.1f} 毫秒封装空隙")
+                self.metrics.emit(self._stage, 0, -1)
+            if step.get("copy_source"):
+                self._copy_file(step["copy_source"], staged)
+            else:
+                cmd = step["cmd"]
+                if "-c:v" in cmd and cmd[cmd.index("-c:v")+1] in ("h264_nvenc", "hevc_nvenc"):
+                    encoder = cmd[cmd.index("-c:v")+1]
+                    if not FFmpegWrapper(cmd[0], "").probe_nvenc_runtime(encoder):
+                        self.log.emit(NVENC_FALLBACK_NOTE)
+                        step = dict(step, cmd=software_command(cmd))
+                if self._cancelled:
+                    raise RuntimeError("已取消")
+                ok, msg = self._run_one(step, done_weight, total_weight)
+                if not ok and not self._cancelled and _HW_ERROR.search(msg) and not _IO_ERROR.search(msg):
+                    soft = software_command(step["cmd"])
+                    if soft:
+                        self._stage = "硬件不可用，切换软件编码"
+                        self.log.emit(self._stage + "，将重试当前步骤一次")
+                        self.metrics.emit(self._stage, 0, -1)
+                        ok, msg = self._run_one(dict(step, cmd=soft), done_weight, total_weight)
+                if self._cancelled:
+                    raise RuntimeError("已取消")
+                if not ok:
+                    if _MEDIA_ERROR.search(msg) and not _IO_ERROR.search(msg):
+                        raise MediaMismatch(msg)
+                    raise RuntimeError(msg)
+            done_weight += max(step.get("weight") or 0, 0.1)
+            if step.get("validation"):
+                self.log.emit("正在校验输出的音视频流和时长…")
+                self.metrics.emit("正在验证音视频流与时长", 0, -1)
                 try:
-                    debug_log.write(f"删除未完成的输出文件失败: {path}: {e}")
-                    self.log.emit(f"删除未完成的输出文件失败: {path}")
-                except Exception:
-                    logger.debug("记录输出清理失败", exc_info=True)
+                    duration = validate_media_output(step["cmd"][-1], **step["validation"])
+                except ValueError as exc:
+                    raise MediaMismatch(str(exc)) from exc
+                if self.debug_decode_test and self.debug_output and step.get("decode_points"):
+                    self._check_samples(step, step["cmd"][-1])
+                self.output_duration = duration
+                self.log.emit(f"校验通过，输出时长 {duration:.3f} 秒")
+            self._report_progress(done_weight / total_weight)
+        if self.debug_ffmpeg and not self._cancelled:
+            if self._last_pct < 99:
+                self._last_pct = 99
+                self.progress.emit(99)
+            self.metrics.emit("整理诊断信息", 0, -1)
+            try:
+                self._debug_post_check(staged)
+            except Exception as exc:
+                debug_log.write(f"后检查异常: {exc}")
+
+    def _copy_file(self, source, target):
+        size = max(os.path.getsize(source), 1)
+        with open(source, "rb") as src, open(target, "wb") as dst:
+            while chunk := src.read(4 << 20):
+                if self._cancelled:
+                    raise RuntimeError("已取消")
+                dst.write(chunk)
+                self._report_progress(dst.tell() / size)
+        shutil.copystat(source, target)
 
     def _run_one(self, step, done_weight, total_weight):
         cmd = step.get("cmd") or []
         run_cmd = command_for_popen(cmd)
+        if run_cmd and os.path.basename(run_cmd[0]).lower().startswith("ffmpeg"):
+            run_cmd[2:2] = ["-nostats", "-progress", "pipe:2", "-stats_period", "0.5"]
         duration = float(step.get("duration") or 0)
         weight = max(step.get("weight") or 0, 0.1)
         self.log.emit("命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         if self.debug_ffmpeg:
             debug_log.write("--- 执行命令: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         last_progress = ""
+        dts_count = 0
+        dts_limit = max(64, 4 * step.get("validation", {}).get("segments", 1))
         ui_log = LogCollapser(self.log.emit)
+        errors = []
+        speed, t = 0.0, 0.0
+        started = time.monotonic()
+        last_message = started
+        last_position = 0.0
 
         process = subprocess.Popen(
             run_cmd,
@@ -1073,6 +1394,8 @@ class FFmpegWorker(QThread):
         )
         self._process = process
         try:
+            if self._cancelled:
+                process.kill()
             for line in process.stderr:
                 if self._cancelled:
                     process.kill()
@@ -1080,10 +1403,40 @@ class FFmpegWorker(QThread):
                 line = line.strip()
                 if not line:
                     continue
+                # DTS 日志中的数字逐包变化，普通的逐行去重无法拦住刷屏。
+                if _PROGRESS_KEYS.fullmatch(line) and not ("time=" in line and "speed=" in line):
+                    key, _, value = line.partition("=")
+                    if key == "out_time_us":
+                        t = max(0.0, _number(value) / 1_000_000)
+                    elif key == "speed":
+                        speed = max(0.0, _number(value.rstrip("x")))
+                    elif key == "progress":
+                        now = time.monotonic()
+                        if t > last_position:
+                            last_position, last_message = t, now
+                        fraction = min(1.0, t / duration) if duration > 0 else 0
+                        overall = (done_weight + fraction * weight) / total_weight
+                        self._report_progress(overall)
+                        eta = -1.0
+                        if speed and fraction and now - started >= 1 and now - last_message < 3:
+                            eta = (duration - t) / speed + (total_weight - done_weight - weight) * (
+                                now - started) / (weight * fraction)
+                        self.metrics.emit(self._stage, speed, max(-1.0, eta))
+                        last_progress = f"time={t:.3f}s speed={speed:.2f}x"
+                    continue
+                if _DTS_WARNING.search(line):
+                    dts_count += 1
+                    if dts_count >= dts_limit:
+                        process.kill()
+                        return False, "时间戳持续倒退，已中止以避免输出损坏。请检查源文件。"
+                    if dts_count > 1:
+                        continue
                 # 进度行只推动进度条。诊断日志仍只保留最后一条。
                 is_progress = is_progress_line(line)
                 if not is_progress:
                     ui_log.push(line)
+                    errors.append(line[:400])
+                    del errors[:-14]
                 if self.debug_ffmpeg:
                     if line.startswith("frame=") or ("time=" in line and "speed=" in line):
                         last_progress = line
@@ -1093,11 +1446,19 @@ class FFmpegWorker(QThread):
                     t = parse_progress_time(line)
                     if t is not None and duration > 0 and total_weight > 0:
                         frac = min(t / duration, 1.0)
-                        pct = min(int((done_weight + frac * weight) / total_weight * 100), 99)
-                        self.progress.emit(pct)
+                        self._report_progress((done_weight + frac * weight) / total_weight)
             process.wait()
         finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stderr.close()
             self._process = None
+            if dts_count:
+                summary = f"检测到 {dts_count} 条时间戳倒退警告，已合并显示"
+                self.log.emit(summary)
+                if self.debug_ffmpeg:
+                    debug_log.write(summary)
             ui_log.flush()
             if self.debug_ffmpeg:
                 debug_log.flush()
@@ -1107,7 +1468,8 @@ class FFmpegWorker(QThread):
             debug_log.write(f"--- 返回码: {process.returncode}")
         if process.returncode == 0:
             return True, "完成"
-        return False, f"FFmpeg 返回码: {process.returncode}"
+        reason = "\n".join(errors)
+        return False, f"FFmpeg 返回码: {process.returncode}\n{reason}"
 
     def _cleanup(self):
         for path in self.cleanup:

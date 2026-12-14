@@ -7,7 +7,19 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from flv_hevc_fix import convert_flv, detect_legacy_hevc_flv
+from flv_hevc_fix import FlvFixError, convert_flv, detect_legacy_hevc_flv
+
+
+def test_same_path_cannot_truncate_input():
+    import pytest
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "source.flv")
+        with open(path, "wb") as handle:
+            handle.write(b"keep")
+        with pytest.raises(FlvFixError):
+            convert_flv(path, path)
+        with open(path, "rb") as handle:
+            assert handle.read() == b"keep"
 
 
 def _tag(ttype, data, ts=0):

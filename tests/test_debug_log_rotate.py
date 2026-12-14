@@ -54,3 +54,13 @@ def test_disabled_log_writes_nothing(tmp_path, monkeypatch):
     debug_log.log_probe("ffprobe", str(tmp_path / "missing.mp4"), "x")
     debug_log.log_decode_test("ffmpeg", str(tmp_path / "missing.mp4"))
     assert not path.exists()
+
+
+def test_rotation_during_same_step(tmp_path, monkeypatch):
+    path = tmp_path / "merge_debug_log.txt"
+    _bind(monkeypatch, path)
+    monkeypatch.setattr(debug_log, "_MAX_LOG_BYTES", 16)
+    debug_log.write("x" * 18)
+    debug_log.write("next")
+    assert path.read_text().strip() == "next"
+    assert (tmp_path / (path.name + ".1")).read_text().strip() == "x" * 18

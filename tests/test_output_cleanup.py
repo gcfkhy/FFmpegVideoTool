@@ -38,9 +38,7 @@ def test_failure_deletes_output_written_this_run(tmp_path, monkeypatch):
     script = "import sys; open(sys.argv[1], 'wb').write(b'partial'); raise SystemExit(1)"
     _worker, logs = _run([sys.executable, "-c", script, str(out)], [str(out)])
     assert not out.exists()
-    assert any("已删除未完成的输出文件" in line for line in logs)
-    logged = (tmp_path / "merge_debug_log.txt").read_text(encoding="utf-8")
-    assert "已删除未完成的输出文件" in logged
+    assert not list(tmp_path.glob(".mediakit_*"))
 
 
 def test_cancel_deletes_output_written_this_run(tmp_path, monkeypatch):
@@ -52,7 +50,7 @@ def test_cancel_deletes_output_written_this_run(tmp_path, monkeypatch):
 
     def killer():
         for _ in range(100):
-            if out.exists():
+            if list(tmp_path.glob(".mediakit_*/output.mp4")):
                 worker.cancel()
                 return
             time.sleep(0.05)
@@ -62,7 +60,9 @@ def test_cancel_deletes_output_written_this_run(tmp_path, monkeypatch):
     thread.start()
     worker.run()
     thread.join(5)
+    assert worker._cancelled
     assert not out.exists()
+    assert not list(tmp_path.glob(".mediakit_*"))
 
 
 def test_failure_keeps_file_older_than_this_run(tmp_path, monkeypatch):
@@ -76,16 +76,25 @@ def test_failure_keeps_file_older_than_this_run(tmp_path, monkeypatch):
     assert out.read_bytes() == b"keep-me"
 
 
-def test_delete_failure_does_not_raise(tmp_path, monkeypatch):
-    _isolate_log(monkeypatch, tmp_path)
-    out = tmp_path / "out.mp4"
-    script = "import sys; open(sys.argv[1], 'wb').write(b'x'); raise SystemExit(1)"
-
-    def boom(_path):
-        raise OSError("denied")
-
-    monkeypatch.setattr(os, "remove", boom)
+def test_failure_after_open_keeps_recent_output(tmp_path):
+    out = tmp_path / "old.mp4"
+    out.write_bytes(b"original")
+    script = "import sys; open(sys.argv[1], 'wb').write(b'partial'); raise SystemExit(1)"
     _run([sys.executable, "-c", script, str(out)], [str(out)])
-    logged = (tmp_path / "merge_debug_log.txt").read_text(encoding="utf-8")
-    assert "删除未完成的输出文件失败" in logged
-    assert out.is_file()
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob(".mediakit_*"))
+
+
+def test_publish_failure_is_reported_and_does_not_delete_old_file(tmp_path, monkeypatch):
+    out = tmp_path / "locked.mp4"
+    out.write_bytes(b"old")
+    script = "import sys; open(sys.argv[1], 'wb').write(b'new')"
+
+    def deny(*args):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(os, "replace", deny)
+    worker = FFmpegWorker([sys.executable, "-c", script, str(out)], outputs=[str(out)])
+    assert worker.execute() == (False, "locked")
+    assert out.read_bytes() == b"old"
+    assert not list(tmp_path.glob(".mediakit_*"))

@@ -35,7 +35,8 @@ def test_write_concat_list_uses_escape(tmp_path):
 
 
 def _tool(name):
-    exe = shutil.which(name)
+    bundled = os.path.join(ROOT, "ffmpeg_bin", name + ".exe")
+    exe = bundled if os.name == "nt" and os.path.isfile(bundled) else shutil.which(name)
     if not exe:
         pytest.skip(f"{name} not on PATH")
     return exe

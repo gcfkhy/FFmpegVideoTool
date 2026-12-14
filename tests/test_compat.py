@@ -97,7 +97,9 @@ def test_pick_majority_codec_and_pix_fmt():
     assert profile_key(_parsed(ch=1))[5] == 1
 
 
-def test_transcode_sets_majority_pix_fmt_and_channels():
+def test_transcode_sets_majority_pix_fmt_and_channels(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     ff = FFmpegWrapper("ffmpeg", "ffprobe")
     majority = profile_key(_parsed(pix="yuv420p", ch=2))
     ten_bit = _parsed(pix="yuv420p10le", ch=2)
@@ -121,8 +123,12 @@ def test_transcode_sets_majority_pix_fmt_and_channels():
     plan = ff.build_merge_plan(
         [path for path, _info in infos], "out.mp4", infos,
         re_encode=True, use_nvenc=False, speed="fastest")
-    assert len(plan["steps"]) == 2
-    transcode = plan["steps"][0]["cmd"]
+    assert len(plan["steps"]) == 4
+    for step in plan["steps"][:2]:
+        cmd = step["cmd"]
+        assert cmd[cmd.index("-c:v") + 1] == "copy"
+        assert cmd[cmd.index("-c:a") + 1] == "copy"
+    transcode = plan["steps"][2]["cmd"]
     assert "c.mp4" in transcode
     assert transcode[transcode.index("-pix_fmt") + 1] == "yuv420p"
-    assert "-filter_complex" not in plan["steps"][1]["cmd"]
+    assert "-filter_complex" not in plan["steps"][-1]["cmd"]

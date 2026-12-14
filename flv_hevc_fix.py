@@ -7,6 +7,8 @@
 import os
 import sys
 
+from paths import same_file
+
 LEGACY_HEVC_ID = 12
 FOURCC_HEVC = b"hvc1"
 _COPY_CHUNK = 1 << 20
@@ -47,6 +49,8 @@ def detect_legacy_hevc_flv(path, max_tags=400):
 
 def convert_flv(src, dst, progress_cb=None, cancel_cb=None):
     """返回 (改写的视频tag数, 丢弃的tag数)。cancel_cb() 为真时抛 FlvFixError。"""
+    if same_file(src, dst):
+        raise FlvFixError("修复输出不能与源文件相同")
     total = os.path.getsize(src)
     converted = dropped = 0
     with open(src, "rb") as fi, open(dst, "wb", buffering=_COPY_CHUNK) as fo:

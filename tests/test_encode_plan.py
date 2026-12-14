@@ -81,7 +81,9 @@ def test_majority():
     assert pick_majority(unique)[0] is None
 
 
-def test_merge_plan_copy_and_smart():
+def test_merge_plan_copy_and_smart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     ff = FFmpegWrapper("ffmpeg", "ffprobe")
     matched = [
         ("a.mp4", _info("h264", 1920, 1080, duration=5)),
@@ -94,11 +96,15 @@ def test_merge_plan_copy_and_smart():
     mixed = matched + [("c.mp4", _info("hevc", 1920, 1080, duration=3))]
     paths = [p for p, _ in mixed]
     plan = ff.build_merge_plan(paths, "out.mp4", mixed, re_encode=True, use_nvenc=True, speed="fastest")
-    assert len(plan["steps"]) == 2
-    transcode = plan["steps"][0]["cmd"]
+    assert len(plan["steps"]) == 4
+    for step in plan["steps"][:2]:
+        cmd = step["cmd"]
+        assert cmd[cmd.index("-c:v") + 1] == "copy"
+        assert cmd[cmd.index("-c:a") + 1] == "copy"
+    transcode = plan["steps"][2]["cmd"]
     assert "hevc_nvenc" not in transcode or "h264_nvenc" in transcode
     assert "-preset" in transcode and "p1" in transcode
-    assert plan["steps"][1]["cmd"][-4] == "copy" or "copy" in plan["steps"][1]["cmd"]
+    assert plan["steps"][-1]["cmd"][-4] == "copy" or "copy" in plan["steps"][-1]["cmd"]
 
     all_diff = [
         ("a.mp4", _info("h264", 1920, 1080)),
@@ -327,15 +333,5 @@ def test_debug_log_collapses_duplicate_lines():
 
 
 if __name__ == "__main__":
-    tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
-    failed = 0
-    for fn in tests:
-        try:
-            fn()
-            print(f"ok  {fn.__name__}")
-        except Exception as e:
-            failed += 1
-            print(f"FAIL {fn.__name__}: {e}")
-    if failed:
-        sys.exit(1)
-    print(f"\n{len(tests)} passed")
+    import pytest
+    sys.exit(pytest.main([__file__, "-q"]))

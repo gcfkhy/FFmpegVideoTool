@@ -21,18 +21,10 @@ from PySide6.QtCore import QThread, Signal
 from app_log import logger
 
 from ffmpeg_core import (
-    H264_NVENC_PIX_FMT,
-    NO_WINDOW,
-    LogCollapser,
+    FFmpegWorker, NO_WINDOW, mux_args, resolve_encoder, h264_output_needs_8bit,
     audio_encode_args,
-    command_for_popen,
     escape_filter_path,
-    hevc_mp4_tag_args,
     hwaccel_prefix,
-    is_progress_line,
-    h264_output_needs_8bit,
-    parse_progress_time,
-    resolve_encoder,
     video_encode_args,
 )
 
@@ -75,7 +67,7 @@ def probe_video(ffprobe, path):
     ]
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=30,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             creationflags=NO_WINDOW,
         )
         if result.returncode != 0:
@@ -107,10 +99,9 @@ def probe_video(ffprobe, path):
             duration = 0.0
         tags = info.get("format", {}).get("tags") or {}
         comment = tags.get("comment", "")
-        pix_fmt = v_stream.get("pix_fmt") or ""
         return {
             "width": width, "height": height,
-            "codec": codec_name, "pix_fmt": pix_fmt,
+            "codec": codec_name, "pix_fmt": v_stream.get("pix_fmt"),
             "fps": fps, "duration": duration, "comment": comment.strip(),
             "audio": {
                 "codec": a_stream.get("codec_name", "") if a_stream else "",
@@ -142,10 +133,9 @@ def is_marked(probe):
 
 def _target_size(width, height, max_w=1920, max_h=1080):
     """限制最大分辨率，保持宽高比"""
-    if width <= max_w and height <= max_h:
-        return width, height
-    ratio = min(max_w / width, max_h / height)
-    return int(width * ratio), int(height * ratio)
+    ratio = min(1.0, max_w / width, max_h / height)
+    # 4:2:0 要求宽高为偶数，1080×1920 的竖屏录制会缩放到 607.5 像素宽。
+    return max(2, round(width * ratio / 2) * 2), max(2, round(height * ratio / 2) * 2)
 
 
 def generate_positions(duration, frequency_factor=7, height=1080):
@@ -291,12 +281,10 @@ def build_command(ffmpeg, input_path, output_path, font, probe,
         cmd.extend(["-vf", ",".join(filters)])
     cmd.extend(video_encode_args(
         codec, use_nvenc, speed, bitrate_k=video_bitrate_k))
-    encoder = resolve_encoder(codec, use_nvenc)
-    if h264_output_needs_8bit(encoder, probe.get("pix_fmt")):
-        cmd.extend(["-pix_fmt", H264_NVENC_PIX_FMT])
-    # 与合并、压缩一致：HEVC 写进 mp4/mov 用 hvc1，否则不少播放器只有声音
-    cmd.extend(hevc_mp4_tag_args(encoder, output_path))
+    if h264_output_needs_8bit(resolve_encoder(codec, use_nvenc), probe.get("pix_fmt")):
+        cmd.extend(["-pix_fmt", "yuv420p"])
     cmd.extend(audio_encode_args(probe.get("audio"), audio_bitrate_k))
+    cmd.extend(mux_args(codec, output_path))
     cmd.append(output_path)
     return cmd, probe["duration"], [ass_path]
 
@@ -313,83 +301,52 @@ class VideoWatermarkWorker(QThread):
     """后台批量执行视频加水印"""
 
     progress = Signal(int)          # 总进度 0-100
+    metrics = Signal(str, float, float)
     file_progress = Signal(int)     # 当前文件进度 0-100
     log = Signal(str)
     finished_signal = Signal(bool, str)
 
-    def __init__(self, jobs, parent=None):
+    def __init__(self, jobs, parent=None, ffprobe=None):
         """jobs: [(input_path, temp_path, replace, cmd, duration, extra_temps), ...]"""
         super().__init__(parent)
         self.jobs = jobs
+        self.ffprobe = ffprobe
         self._cancelled = False
-        self._process = None
+        self._active = None
 
     def cancel(self):
         self._cancelled = True
-        if self._process is not None:
-            try:
-                self._process.kill()
-            except Exception:
-                logger.debug("结束水印 ffmpeg 进程失败", exc_info=True)
+        worker = self._active
+        if worker is not None:
+            worker.cancel()
 
-    def _run_one(self, idx, input_path, temp_path, replace, cmd, duration, extra_temps):
+    def _run_one(self, idx, input_path, temp_path, replace, cmd, duration):
         total = len(self.jobs)
         self.log.emit(f"({idx + 1}/{total}) {input_path}")
-        self.log.emit("命令: " + " ".join(
-            f'"{c}"' if " " in c else c for c in cmd))
-        # 与 FFmpegWorker 一致：插入 -nostdin，stdin/stdout 不接管道
-        process = subprocess.Popen(
-            command_for_popen(cmd),
-            stderr=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-            creationflags=NO_WINDOW,
-        )
-        self._process = process
-        ui_log = LogCollapser(self.log.emit)
-        try:
-            for line in process.stderr:
-                if self._cancelled:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                # 进度行只推动进度条，连续相同的行折叠
-                if not is_progress_line(line):
-                    ui_log.push(line)
-                if "time=" in line and duration > 0:
-                    t = parse_progress_time(line)
-                    if t is not None:
-                        file_pct = min(int(t / duration * 100), 100)
-                        self.file_progress.emit(file_pct)
-                        overall = (idx + file_pct / 100) / total
-                        self.progress.emit(min(int(overall * 100), 99))
-            process.wait()
-        finally:
-            self._process = None
-            ui_log.flush()
-            self._cleanup_temps(extra_temps)
-        if self._cancelled:
-            self._cleanup_temp(temp_path, input_path)
-            return False
-        if process.returncode != 0:
-            self._cleanup_temp(temp_path, input_path)
-            self.log.emit(f"✗ 失败（返回码 {process.returncode}）: "
-                          f"{os.path.basename(input_path)}")
-            return False
-        if replace:
-            os.replace(temp_path, input_path)
-        return True
+        target = input_path if replace else temp_path
+        worker = FFmpegWorker([*cmd[:-1], target], duration, outputs=[target])
+        if self.ffprobe:
+            worker.steps[0]["validation"] = dict(
+                ffprobe=self.ffprobe, expected=duration, has_audio="-c:a" in cmd, segments=1)
+        self._active = worker
 
-    @staticmethod
-    def _cleanup_temp(temp_path, input_path):
+        def report(pct):
+            self.file_progress.emit(pct)
+            self.progress.emit(min(int((idx * 100 + pct) / total), 99))
+
+        worker.steps[0]["label"] = f"正在添加水印  {idx+1}/{total}"
+        worker.metrics.connect(self.metrics.emit)
+        worker.progress.connect(report)
+        worker.log.connect(self.log.emit)
         try:
-            if os.path.abspath(temp_path) != os.path.abspath(input_path) \
-                    and os.path.exists(temp_path):
-                os.remove(temp_path)
-        except Exception:
-            logger.debug("删除水印临时文件失败", exc_info=True)
+            if self._cancelled:
+                return False
+            ok, message = worker.execute()
+            if not ok:
+                self.log.emit(f"✗ {os.path.basename(input_path)} 处理失败，{message}")
+            return ok
+        finally:
+            self._active = None
 
     @staticmethod
     def _cleanup_temps(paths):
@@ -402,21 +359,66 @@ class VideoWatermarkWorker(QThread):
 
     def run(self):
         done = 0
-        for idx, job in enumerate(self.jobs):
-            if self._cancelled:
-                break
-            input_path, temp_path, replace, cmd, duration = job[:5]
-            extra_temps = job[5] if len(job) > 5 else []
-            try:
-                if self._run_one(idx, input_path, temp_path, replace, cmd,
-                                 duration, extra_temps):
+        sources = {os.path.normcase(os.path.realpath(job[0])) for job in self.jobs}
+        try:
+            for idx, job in enumerate(self.jobs):
+                if self._cancelled:
+                    break
+                if not job[2] and os.path.normcase(os.path.realpath(job[1])) in sources:
+                    self.log.emit(f"✗ 输出与批次源文件冲突，跳过 {job[1]}")
+                    continue
+                if self._run_one(idx, *job[:5]):
                     done += 1
-            except Exception as e:
-                self.log.emit(f"✗ 异常: {e}")
-                self._cleanup_temps(extra_temps)
+        except Exception as exc:
+            self.log.emit(f"✗ 水印任务异常，{exc}")
+        finally:
+            for job in self.jobs:
+                self._cleanup_temps(job[5] if len(job) > 5 else [])
         if self._cancelled:
             self.finished_signal.emit(False, "已取消")
         else:
-            self.progress.emit(100)
-            self.finished_signal.emit(
-                True, f"完成，成功处理 {done}/{len(self.jobs)} 个文件")
+            success = done == len(self.jobs) and done > 0
+            if success:
+                self.progress.emit(100)
+            self.finished_signal.emit(success, f"成功处理 {done}/{len(self.jobs)} 个文件")
+
+
+class WatermarkBatch(VideoWatermarkWorker):
+    """后台准备任务。取消时停止创建字幕，已准备的文件仍由同一 worker 清理。"""
+
+    def __init__(self, files, ffmpeg, ffprobe, font, as_new, skip, options):
+        super().__init__([], ffprobe=ffprobe)
+        self.files = files
+        self.ffmpeg = ffmpeg
+        self.font = font
+        self.as_new = as_new
+        self.skip = skip
+        self.options = options
+
+    def run(self):
+        try:
+            for i, path in enumerate(self.files):
+                if self._cancelled:
+                    break
+                self.metrics.emit(f"读取视频  {i+1}/{len(self.files)}", 0, -1)
+                probe = probe_video(self.ffprobe, path)
+                if self._cancelled:
+                    break
+                if not probe or probe["duration"] <= 0:
+                    raise ValueError(f"无法读取视频流或时长，{os.path.basename(path)}")
+                if self.skip and is_marked(probe):
+                    self.log.emit(f"已加水印，跳过 {path}")
+                    continue
+                target = suggest_output(path, self.as_new)
+                cmd, dur, extras = build_command(self.ffmpeg, path, target,
+                                                  self.font, probe, **self.options)
+                self.jobs.append((path, target, not self.as_new, cmd, dur, extras))
+            if not self.jobs and not self._cancelled:
+                self.finished_signal.emit(True, "全部视频已加过水印，无需处理。")
+                return
+        except Exception as exc:
+            for job in self.jobs:
+                self._cleanup_temps(job[5])
+            self.finished_signal.emit(False, str(exc))
+            return
+        super().run()

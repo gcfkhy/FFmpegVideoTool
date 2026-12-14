@@ -16,3 +16,10 @@ def test_sorter_compact_and_dashed_dates():
     assert FileSorter.extract_timestamp(compact) == datetime(2026, 11, 30, 23, 35, 24)
     assert FileSorter.extract_timestamp(dashed) == datetime(2026, 11, 30)
     assert FileSorter.sort_files([compact, dashed]) == [dashed, compact]
+
+
+def test_room_number_does_not_hide_timestamp():
+    early = "录制-12345678-20261210-233406-152-片段.flv"
+    late = "录制-12345678-20261210-235122-681-片段.flv"
+    assert FileSorter.extract_timestamp(early) == datetime(2026, 12, 10, 23, 34, 6)
+    assert FileSorter.sort_files([late, early]) == [early, late]
