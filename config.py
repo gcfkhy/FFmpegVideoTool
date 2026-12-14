@@ -65,7 +65,12 @@ class Config:
             except Exception:
                 logger.debug("配置文件无法解析，改用默认值", exc_info=True)
                 try:
-                    os.replace(path, path + ".bad")
+                    backup = path + ".bad"
+                    n = 1
+                    while os.path.exists(backup):
+                        backup = f"{path}.bad.{n}"
+                        n += 1
+                    os.replace(path, backup)
                 except Exception:
                     logger.debug("无法重命名损坏的配置文件", exc_info=True)
                 loaded = {}
@@ -75,11 +80,18 @@ class Config:
         path = self._config_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _defaults(self):
         return {
@@ -104,6 +116,14 @@ class Config:
             return self.data.get(key, "")
         return self.data.get(key, default)
 
+    def update(self, **values):
+        previous = self.data
+        self.data = {**previous, **values}
+        try:
+            self.save()
+        except Exception:
+            self.data = previous
+            raise
+
     def set(self, key, value):
-        self.data[key] = value
-        self.save()
+        self.update(**{key: value})

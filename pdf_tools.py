@@ -16,6 +16,7 @@ import sys
 from PySide6.QtCore import QThread, Signal
 
 from app_log import logger
+from paths import staged_output
 
 try:  # 新版 PyMuPDF
     import pymupdf as fitz
@@ -50,7 +51,10 @@ def font_path():
         base = getattr(sys, "_MEIPASS", None) or app_dir()
     else:
         base = app_dir()
-    return os.path.join(base, "msyh.ttc")
+    bundled = os.path.join(base, "msyh.ttc")
+    if os.path.isfile(bundled):
+        return bundled
+    return os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "msyh.ttc")
 
 
 def _ensure_pywin32():
@@ -120,6 +124,29 @@ def compute_output(file, base_dir, out_dir, dir_suffix="", ext=None, in_place=Tr
     return os.path.join(os.path.dirname(file), stem + ext)
 
 
+def _batch_outputs(files, out_dir, office=False):
+    """批量输入来自多个子目录时，提前发现同名目标，防止相互覆盖。"""
+    outputs = []
+    seen = set()
+    for src in files:
+        out = compute_output(src, None, out_dir, dir_suffix="_PDF" if office else "",
+                             ext=".pdf" if office else None)
+        key = os.path.normcase(os.path.realpath(out))
+        if key in seen:
+            raise ValueError(f"多个文件将写入同一位置，请分开处理或更改文件名。\n{out}")
+        seen.add(key)
+        outputs.append(out)
+    return outputs
+
+
+def _write_pdf(writer, out, should_cancel):
+    with staged_output(out) as temp:
+        with open(temp, "wb") as handle:
+            writer.write(handle)
+        if should_cancel and should_cancel():
+            raise OperationCancelled()
+
+
 # ==================== Word 转 PDF ====================
 def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
     """将 Word 文档批量导出为 PDF（接受修订、删除批注，但不修改原文件）。
@@ -129,17 +156,17 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
     """
     _ensure_pywin32()
     try:
-        import pythoncom
+        import pythoncom  # noqa: F401
         import win32com.client
     except ImportError as e:
         raise RuntimeError(f"pywin32 组件加载失败: {e}")
 
+    files = [f for f in files if not _is_office_lock(f)]
     total = len(files)
     if total == 0:
         return 0
 
-    # 每次转换都在新的后台线程里跑。pythoncom 只在首次导入的线程里自动初始化 COM，
-    # 不手动初始化的话，第二次转换（或先转过 PPT）会报「尚未调用 CoInitialize」
+    outputs = _batch_outputs(files, out_dir, office=True)
     pythoncom.CoInitialize()
     word = None
     try:
@@ -159,8 +186,7 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
             if report:
                 report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
 
-            out = compute_output(src, None, out_dir, dir_suffix="_PDF", ext=".pdf")
-            os.makedirs(os.path.dirname(out), exist_ok=True)
+            out = outputs[idx]
             try:
                 doc = word.Documents.Open(
                     os.path.abspath(src),
@@ -177,15 +203,16 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
                         logger.debug("接受 Word 修订失败", exc_info=True)
                     for i in range(doc.Comments.Count, 0, -1):
                         doc.Comments(i).Delete()
-                    doc.ExportAsFixedFormat(
-                        OutputFileName=os.path.abspath(out),
-                        ExportFormat=17,  # wdExportFormatPDF
-                        OpenAfterExport=False,
-                        OptimizeFor=0,
-                        Range=0,
-                        Item=0,  # 仅文档内容，不带修订标记
-                        CreateBookmarks=0,
-                    )
+                    with staged_output(out) as temp:
+                        doc.ExportAsFixedFormat(
+                            OutputFileName=os.path.abspath(temp),
+                            ExportFormat=17,  # wdExportFormatPDF
+                            OpenAfterExport=False,
+                            OptimizeFor=0,
+                            Range=0,
+                            Item=0,  # 仅文档内容，不带修订标记
+                            CreateBookmarks=0,
+                        )
                 finally:
                     doc.Close(SaveChanges=False)
                 ok += 1
@@ -203,11 +230,7 @@ def word_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
                 word.Quit()
             except Exception:
                 logger.debug("退出 Word 失败", exc_info=True)
-            word = None
-        try:
-            pythoncom.CoUninitialize()
-        except Exception:
-            logger.debug("释放 COM 失败", exc_info=True)
+        pythoncom.CoUninitialize()
 
 
 def _is_office_lock(path):
@@ -235,6 +258,7 @@ def ppt_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
     if total == 0:
         return 0
 
+    outputs = _batch_outputs(files, out_dir, office=True)
     # 后台线程调用 COM 需要先进入 STA
     pythoncom.CoInitialize()
     app = None
@@ -258,14 +282,14 @@ def ppt_to_pdf(files, out_dir="", report=None, should_cancel=None, log=None):
             if report:
                 report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
 
-            out = compute_output(src, None, out_dir, dir_suffix="_PDF", ext=".pdf")
-            os.makedirs(os.path.dirname(out), exist_ok=True)
+            out = outputs[idx]
             pres = None
             try:
                 # msoTrue=-1, msoFalse=0：只读、不新建副本、不显示窗口
                 pres = app.Presentations.Open(
                     os.path.abspath(src), -1, 0, 0)
-                _export_ppt_pdf(pres, os.path.abspath(out))
+                with staged_output(out) as temp:
+                    _export_ppt_pdf(pres, temp)
                 ok += 1
                 if log:
                     log(f"✓ {src} → {out}")
@@ -321,6 +345,8 @@ def set_pdf_permissions(files, out_dir="", password="", allow_print=False,
     - allow_annotate: 批注与填写表单
     无障碍读屏（辅助提取）始终保持可用。
     """
+    if not password.strip():
+        raise ValueError("请设置 PDF 权限密码")
     flag = int(UserAccessPermissions.EXTRACT_TEXT_AND_GRAPHICS)
     if allow_print:
         flag |= int(UserAccessPermissions.PRINT
@@ -334,6 +360,7 @@ def set_pdf_permissions(files, out_dir="", password="", allow_print=False,
         flag |= int(UserAccessPermissions.ADD_OR_MODIFY
                     | UserAccessPermissions.FILL_FORM_FIELDS)
 
+    outputs = _batch_outputs(files, out_dir)
     total = len(files)
     ok = 0
     for idx, src in enumerate(files):
@@ -341,8 +368,7 @@ def set_pdf_permissions(files, out_dir="", password="", allow_print=False,
             raise OperationCancelled()
         if report:
             report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
-        out = compute_output(src, None, out_dir)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
+        out = outputs[idx]
         try:
             reader = PdfReader(src)
             if reader.is_encrypted:
@@ -350,15 +376,17 @@ def set_pdf_permissions(files, out_dir="", password="", allow_print=False,
                     log(f"✗ 已加密，跳过: {os.path.basename(src)}")
                 continue
             writer = PdfWriter()
-            for page in reader.pages:
-                writer.add_page(page)
+            # 某些 PDF 的 /ID 会被解析成文本，直接克隆会使加密哈希失败。
+            # 保留目录、页面和元数据，由 encrypt 为新文件生成二进制 ID。
+            writer.clone_reader_document_root(reader)
+            if reader.metadata:
+                writer.add_metadata(reader.metadata)
             writer.encrypt(
                 user_password="",
-                owner_password=password or "1234567890",
+                owner_password=password,
                 permissions_flag=flag,
             )
-            with open(out, "wb") as f:
-                writer.write(f)
+            _write_pdf(writer, out, should_cancel)
             ok += 1
             if log:
                 log(f"✓ {src} → {out}")
@@ -399,6 +427,7 @@ def add_text_watermark(files, out_dir="", text="示例水印文字", font=None,
                        report=None, should_cancel=None, log=None):
     """为 PDF 添加平铺文字水印（保留文字可选中等特性）"""
     font = font or font_path()
+    outputs = _batch_outputs(files, out_dir)
     total = len(files)
     ok = 0
     for idx, src in enumerate(files):
@@ -406,20 +435,20 @@ def add_text_watermark(files, out_dir="", text="示例水印文字", font=None,
             raise OperationCancelled()
         if report:
             report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
-        out = compute_output(src, None, out_dir)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
+        out = outputs[idx]
         try:
             reader = PdfReader(src)
             writer = PdfWriter()
-            for page in reader.pages:
+            writer.clone_document_from_reader(reader)
+            for page in writer.pages:
+                if should_cancel and should_cancel():
+                    raise OperationCancelled()
                 box = page.mediabox
                 wm = _draw_watermark_pdf(text, font, float(box.width),
                                          float(box.height), rows, cols,
                                          font_size, opacity, angle)
                 page.merge_page(wm.pages[0])
-                writer.add_page(page)
-            with open(out, "wb") as f:
-                writer.write(f)
+            _write_pdf(writer, out, should_cancel)
             ok += 1
             if log:
                 log(f"✓ {src} → {out}")
@@ -436,21 +465,18 @@ def _tile_watermark_on_image(img, text, font, rows, cols, font_size,
                              opacity, angle):
     """在图片上平铺旋转文字水印（内存中完成）"""
     watermark = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(watermark)
     padding = 4
+    text_img = Image.new("RGBA", (font_size * len(text) + padding * 2,
+                                  font_size + padding * 2), (0, 0, 0, 0))
+    ImageDraw.Draw(text_img).text((padding, padding), text, font=font,
+                                  fill=(0, 0, 0, int(255 * opacity)))
+    rotated = text_img.rotate(angle, expand=True)
+    w, h = img.size
     for i in range(rows):
         for j in range(cols):
-            w, h = img.size
-            text_img = Image.new(
-                "RGBA", (font_size * len(text) + padding * 2,
-                         font_size + padding * 2), (0, 0, 0, 0))
-            td = ImageDraw.Draw(text_img)
-            td.text((padding, padding), text, font=font,
-                    fill=(0, 0, 0, int(255 * opacity)))
-            rotated = text_img.rotate(angle, expand=True)
             x = int((j + 0.5) * w / cols - rotated.width / 2)
             y = int((i + 0.5) * h / rows - rotated.height / 2)
-            watermark.paste(rotated, (x, y), rotated)
+            watermark.alpha_composite(rotated, dest=(x, y))
     return Image.alpha_composite(img.convert("RGBA"), watermark).convert("RGB")
 
 
@@ -461,6 +487,7 @@ def convert_to_image_pdf(files, out_dir="", text="示例水印文字", font=None
     """将 PDF 每页渲染为图片并平铺文字水印后重组（文字不可选中提取）"""
     font = font or font_path()
     truetype = ImageFont.truetype(font, font_size)
+    outputs = _batch_outputs(files, out_dir)
     total = len(files)
     ok = 0
     for idx, src in enumerate(files):
@@ -468,39 +495,37 @@ def convert_to_image_pdf(files, out_dir="", text="示例水印文字", font=None
             raise OperationCancelled()
         if report:
             report(idx / total, f"({idx + 1}/{total}) {os.path.basename(src)}")
-        out = compute_output(src, None, out_dir)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
+        out = outputs[idx]
         try:
-            doc = fitz.open(src)
-            output = fitz.open()
-            page_total = doc.page_count
-            for page_num in range(page_total):
+            with staged_output(out) as temp, fitz.open(src) as doc, fitz.open() as output:
+                page_total = doc.page_count
+                for page_num in range(page_total):
+                    if should_cancel and should_cancel():
+                        raise OperationCancelled()
+                    if report:
+                        # 文件级进度 + 页级细分
+                        report(
+                            (idx + page_num / max(page_total, 1)) / total,
+                            f"({idx + 1}/{total}) {os.path.basename(src)} "
+                            f"第{page_num + 1}/{page_total}页",
+                        )
+                    page = doc[page_num]
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    img = _tile_watermark_on_image(
+                        img, text, truetype, rows, cols, font_size, opacity, angle
+                    )
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=min(quality, 100),
+                             optimize=True)
+                    buf.seek(0)
+                    # 缩放只影响栅格精度，PDF 的物理页面尺寸保持原样。
+                    rect = page.rect
+                    new_page = output.new_page(width=rect.width, height=rect.height)
+                    new_page.insert_image(rect, stream=buf.getvalue())
+                output.save(temp, deflate=True, garbage=3)
                 if should_cancel and should_cancel():
                     raise OperationCancelled()
-                if report:
-                    # 文件级进度 + 页级细分
-                    report(
-                        (idx + page_num / max(page_total, 1)) / total,
-                        f"({idx + 1}/{total}) {os.path.basename(src)} "
-                        f"第{page_num + 1}/{page_total}页",
-                    )
-                page = doc[page_num]
-                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                img = _tile_watermark_on_image(
-                    img, text, truetype, rows, cols, font_size, opacity, angle
-                )
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=min(quality, 100),
-                         optimize=True)
-                buf.seek(0)
-                img_pdf = fitz.open("pdf", buf.getvalue())
-                rect = img_pdf[0].rect
-                new_page = output.new_page(width=rect.width, height=rect.height)
-                new_page.insert_image(rect, stream=buf.getvalue())
-            output.save(out, deflate=True, garbage=3)
-            output.close()
-            doc.close()
             ok += 1
             if log:
                 log(f"✓ {src} → {out}")
@@ -520,8 +545,9 @@ class PdfWorker(QThread):
     log = Signal(str)
     finished_signal = Signal(bool, str)
 
-    def __init__(self, task, label, parent=None):
+    def __init__(self, task, label, parent=None, total=None):
         super().__init__(parent)
+        self.total = total
         self.task = task          # 无参可调用（已用 lambda/functools.partial 绑定参数）
         self.label = label        # 任务名，用于完成提示
         self._cancelled = False
@@ -541,6 +567,12 @@ class PdfWorker(QThread):
         try:
             result = self.task(report=report, should_cancel=should_cancel,
                                log=self.log.emit)
+            if self._cancelled:
+                raise OperationCancelled()
+            if not result or (self.total is not None and result < self.total):
+                count = f"{result}/{self.total}" if self.total is not None else str(result)
+                self.finished_signal.emit(False, f"{self.label}成功处理 {count} 个文件，请查看日志")
+                return
             self.progress.emit(100)
             self.finished_signal.emit(True, f"{self.label}完成，共处理 {result} 个文件")
         except OperationCancelled:

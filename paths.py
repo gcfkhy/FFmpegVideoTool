@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+from contextlib import contextmanager
 
 
 def exe_dir():
@@ -19,3 +20,35 @@ def writable_dirs():
     if appdata:
         yield os.path.join(appdata, "MediaKit")
     yield tempfile.gettempdir()
+
+
+def same_file(a, b):
+    """同时识别相对路径、Windows 大小写、符号链接和硬链接。"""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _revision(path):
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@contextmanager
+def staged_output(destination):
+    """在目标卷写入独立文件，成功后一次性替换，异常或取消不碰已有文件。"""
+    directory = os.path.dirname(os.path.abspath(destination))
+    os.makedirs(directory, exist_ok=True)
+    original = _revision(destination)
+    with tempfile.TemporaryDirectory(prefix=".mediakit_", dir=directory) as staging:
+        temp = os.path.join(staging, "output" + os.path.splitext(destination)[1])
+        yield temp
+        if not os.path.isfile(temp) or not os.path.getsize(temp):
+            raise OSError("未生成有效的输出文件")
+        if original != _revision(destination):
+            raise FileExistsError("处理期间目标文件已更改，请选择其他输出路径。")
+        os.replace(temp, destination)
