@@ -315,7 +315,8 @@ class CompressTab(BaseTaskTab):
 
         if info.get("needs_confirm"):
             question = (info.get("note") or "按当前目标大小继续压缩。") + "\n\n仍要开始压缩吗？"
-            if msg_question(self, "目标大小放不下", question) != QMessageBox.Yes:
+            if msg_question(self, "目标大小放不下", question,
+                            confirm_text="继续压缩") != QMessageBox.Yes:
                 return
 
         self.log.clear()

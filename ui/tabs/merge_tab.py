@@ -133,7 +133,8 @@ class MergeTab(BaseTaskTab):
     def _ask_clear(self):
         from PySide6.QtWidgets import QMessageBox
         from ui.theme import msg_question
-        if msg_question(self, "清空文件列表？", "磁盘上的原文件会保留。") == QMessageBox.Yes:
+        if msg_question(self, "清空文件列表？", "磁盘上的原文件会保留。",
+                        confirm_text="清空列表") == QMessageBox.Yes:
             self._clear_all()
 
     def _get_ff(self):

@@ -90,7 +90,8 @@ class WatermarkTab(QWidget):
 
     def _ask_clear(self):
         if self.file_list.count() and msg_question(
-                self, "清空文件列表？", "磁盘上的原文件会保留。") == QMessageBox.Yes:
+                self, "清空文件列表？", "磁盘上的原文件会保留。",
+                confirm_text="清空列表") == QMessageBox.Yes:
             self.file_list.clear()
 
     def _add_files(self):
@@ -140,8 +141,10 @@ class WatermarkTab(QWidget):
                 msg_warn(self, "输出冲突", "输出文件与批次内的源文件重名，请分开处理。")
                 return
         existing = sum(os.path.isfile(p) for p in targets)
-        if existing and msg_question(self, "确认替换文件？",
-                                     f"最多将替换 {existing} 个{'同名输出' if as_new else '原视频'}文件，是否继续？") != QMessageBox.Yes:
+        if existing and msg_question(
+                self, "确认替换文件？",
+                f"最多将替换 {existing} 个{'同名输出' if as_new else '原视频'}文件，是否继续？",
+                confirm_text="替换文件" if as_new else "替换原视频") != QMessageBox.Yes:
             return
         self.log.clear()
         options = dict(

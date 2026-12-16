@@ -205,8 +205,9 @@ class MainWindow(QMainWindow):
 
 
 def _self_test(app, window):
-    """供便携包验收使用，检查实际页面和两项随包程序，不写入用户偏好。"""
+    """供便携包验收使用，检查页面、弹窗和随包程序，不写入用户偏好。"""
     import subprocess
+    from PySide6.QtWidgets import QMessageBox
 
     window.setAttribute(Qt.WA_DontShowOnScreen)
     window.show()
@@ -226,6 +227,20 @@ def _self_test(app, window):
                             return 3
                 if window.grab().isNull():
                     return 4
+            for flags in (QMessageBox.Ok, QMessageBox.Yes | QMessageBox.No):
+                box = theme._make_message_box(window, "按钮自检", "检查文字布局", "LINK", flags)
+                try:
+                    box.setAttribute(Qt.WA_DontShowOnScreen)
+                    box.show()
+                    app.processEvents()
+                    for button in box.buttons():
+                        label = button.text().strip()
+                        if (not label or not button.isVisible() or button.grab().isNull()
+                                or button.width() < button.fontMetrics().horizontalAdvance(label) + 20):
+                            return 5
+                finally:
+                    box.close()
+                    box.deleteLater()
         for key in ("ffmpeg_path", "ffprobe_path"):
             subprocess.run([window.config.get(key), "-version"], timeout=15, check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

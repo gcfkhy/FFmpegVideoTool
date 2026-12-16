@@ -255,7 +255,8 @@ class PdfTab(QWidget):
             from ui.theme import msg_question
             from PySide6.QtWidgets import QMessageBox
             if msg_question(self, "替换原 PDF？",
-                            f"目标位置已有 {existing} 个同名文件，处理成功后会替换这些文件。") != QMessageBox.Yes:
+                            f"目标位置已有 {existing} 个同名文件，处理成功后会替换这些文件。",
+                            confirm_text="替换 PDF") != QMessageBox.Yes:
                 return
 
         if mode == self.MODE_WORD:

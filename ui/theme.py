@@ -1,9 +1,9 @@
 """原生 Qt 主题、线性图标与系统弹窗。"""
 from functools import lru_cache
 
-from PySide6.QtWidgets import QMessageBox, QProxyStyle, QStyle
+from PySide6.QtWidgets import QMessageBox, QProxyStyle, QPushButton, QStyle
 from PySide6.QtGui import QPalette, QColor, QPainter, QPen, QPolygonF, QIcon, QPixmap
-from PySide6.QtCore import Qt, QPointF, QByteArray, QSize
+from PySide6.QtCore import Qt, QPointF, QByteArray, QSize, QLibraryInfo, QTranslator
 from PySide6.QtSvg import QSvgRenderer
 
 APP_NAME = "媒体工具箱"
@@ -104,7 +104,7 @@ QPushButton#link, QPushButton#tiny, QPushButton#drop {color:@MUTED; padding:0 7p
 QPushButton#drop {border-top:1px dashed @BORDER; border-radius:0; font-size:12px;min-height:38px;}
 QPushButton#link:hover, QPushButton#tiny:hover, QPushButton#drop:hover {background:@SELECT;color:@LINK;}
 QPushButton#danger {color:@ERROR;}
-QPushButton#primary, QMessageBox QPushButton:default {background:@ACCENT; color:white; font-size:15px; font-weight:600; border:none; padding:0 26px; min-height:41px; border-radius:11px;}
+QPushButton#primary {background:@ACCENT; color:white; font-size:15px; font-weight:600; border:none; padding:0 26px; min-height:41px; border-radius:11px;}
 QPushButton#primary:hover {background:#238cff;}
 QPushButton#primary:pressed {background:#0065df;}
 QPushButton:disabled, QPushButton#primary:disabled {color:@MUTED; background:@SOFT;}
@@ -136,6 +136,23 @@ QScrollBar::handle:vertical:hover {background:@MUTED;}
 QScrollBar::sub-line:vertical,QScrollBar::add-line:vertical {height:0;}
 QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
 QMessageBox,QDialog {background:@CARD;}
+QMessageBox QLabel#qt_msgbox_label {font-size:16px; font-weight:600; min-width:208px;}
+QMessageBox QLabel#qt_msgbox_informativelabel {color:@TEXT;}
+/* 键盘默认按钮可能在布局后变化。各状态保持相同内边距和边框宽度。 */
+QDialogButtonBox QPushButton {
+    background:@RAISED; color:@TEXT; border:1px solid @BORDER; border-radius:9px;
+    min-width:72px; min-height:34px; padding:0 14px; font-size:14px; font-weight:500;
+}
+QDialogButtonBox QPushButton:hover {background:@HOVER; color:@TEXT; border-color:@ARROW;}
+QDialogButtonBox QPushButton:pressed {background:@SELECT; color:@TEXT;}
+QDialogButtonBox QPushButton:focus {border-color:@ACCENT;}
+QMessageBox QPushButton#dialogAction {background:#0864ce; color:#ffffff; border-color:#0864ce;}
+QMessageBox QPushButton#dialogAction:hover {background:#096bd8; color:#ffffff;}
+QMessageBox QPushButton#dialogAction:pressed {background:#064fa8; color:#ffffff;}
+QMessageBox QPushButton#dialogAction:focus {border-color:#004da6;}
+QDialogButtonBox QPushButton:disabled, QMessageBox QPushButton#dialogAction:disabled {
+    background:@SOFT; color:@MUTED; border-color:@BORDER;
+}
 QToolTip {background:@CARD; color:@TEXT; border:1px solid @BORDER; padding:6px;}
 """
 
@@ -222,6 +239,12 @@ def install_base_style(app):
     global _CHEVRON_STYLE
     _CHEVRON_STYLE = ChevronStyle("Fusion")
     app.setStyle(_CHEVRON_STYLE)
+    # Qt 会在展开、收起详情时重新生成按钮文字，同时翻译 Qt 文件与颜色对话框。
+    if not hasattr(app, "_mediakit_translator"):
+        translator = QTranslator(app)
+        if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+            app.installTranslator(translator)
+            app._mediakit_translator = translator
 
 
 
@@ -248,23 +271,57 @@ def apply_app_theme(app, name):
     return UI_THEME, UI_ICONS
 
 
-def _message(parent, title, text, kind, buttons):
+def _make_message_box(parent, title, text, kind, buttons, confirm_text="继续"):
     box = QMessageBox(parent)
+    box.setOption(QMessageBox.Option.DontUseNativeDialog, True)
     box.setWindowTitle(APP_NAME)
     box.setTextFormat(Qt.PlainText)
     box.setText(title)
-    box.setInformativeText(text[:620])
-    if len(text) > 620:
+    # 多行日志会把按钮推出较矮的屏幕，把完整内容放进可滚动的详情区。
+    lines = text.splitlines()
+    # 长路径中的连续字符不能可靠换行。保留路径两端和扩展名，详情中可复制原文。
+    metrics = box.fontMetrics()
+    preview = [metrics.elidedText(line, Qt.ElideMiddle, 380)
+               if "\\" in line or "/" in line else line for line in lines[:6]]
+    summary = "\n".join(preview)
+    if len(summary) > 180 or len(lines) > 6:
+        summary = summary[:180].rstrip() + "…"
+    if summary != "\n".join(lines):
+        box.setInformativeText(summary)
         box.setDetailedText(text)
+    else:
+        box.setInformativeText(text)
     box.setIconPixmap(icon("done" if kind == "SUCCESS" else "info", kind, 34).pixmap(34, 34))
     box.setStandardButtons(buttons)
-    for flag, label in ((QMessageBox.Yes, "继续"), (QMessageBox.No, "取消"),
-                        (QMessageBox.Ok, "好"), (QMessageBox.Cancel, "取消")):
-        if box.button(flag):
-            box.button(flag).setText(label)
-    if buttons & QMessageBox.No:
-        box.setDefaultButton(QMessageBox.No)
-    return box.exec()
+    for flag, label in ((QMessageBox.Yes, confirm_text), (QMessageBox.No, "取消"),
+                        (QMessageBox.Ok, "确定"), (QMessageBox.Cancel, "取消")):
+        button = box.button(flag)
+        if button is not None:
+            button.setText(label)
+            if flag in (QMessageBox.Ok, QMessageBox.Yes):
+                button.setObjectName("dialogAction")
+                # Qt 创建标准按钮时可能已经缓存了未指定主操作的样式。
+                button.style().unpolish(button)
+                button.style().polish(button)
+    # 视觉主操作与回车默认行为分开，避免误按回车清空或覆盖文件。
+    for flag in (QMessageBox.Cancel, QMessageBox.No, QMessageBox.Ok):
+        if buttons & flag:
+            box.setDefaultButton(flag)
+            box.setEscapeButton(flag)
+            break
+    # 紧凑弹窗会把详情等按钮压到统一的最小宽度，保留字体和样式实测所需的空间。
+    for button in box.findChildren(QPushButton):
+        button.ensurePolished()
+        button.setMinimumWidth(button.sizeHint().width())
+    return box
+
+
+def _message(parent, title, text, kind, buttons, confirm_text="继续"):
+    box = _make_message_box(parent, title, text, kind, buttons, confirm_text)
+    try:
+        return box.exec()
+    finally:
+        box.deleteLater()
 
 
 def msg_info(parent, title, text):
@@ -275,5 +332,6 @@ def msg_warn(parent, title, text):
     return _message(parent, title, text, "WARNING", QMessageBox.Ok)
 
 
-def msg_question(parent, title, text, buttons=QMessageBox.Yes | QMessageBox.No):
-    return _message(parent, title, text, "LINK", buttons)
+def msg_question(parent, title, text, buttons=QMessageBox.Yes | QMessageBox.No,
+                 *, confirm_text="继续"):
+    return _message(parent, title, text, "LINK", buttons, confirm_text)

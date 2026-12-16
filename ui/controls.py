@@ -388,7 +388,8 @@ def output_row(tab):
 def confirm_output(tab, output):
     from PySide6.QtWidgets import QMessageBox
     return not os.path.exists(output) or theme.msg_question(
-        tab, "替换现有文件？", f"验证成功后将替换此文件。\n{output}") == QMessageBox.Yes
+        tab, "替换现有文件？", f"验证成功后将替换此文件。\n{output}",
+        confirm_text="替换文件") == QMessageBox.Yes
 
 
 class WatermarkPreview(QWidget):
